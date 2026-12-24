@@ -1,0 +1,107 @@
+namespace neuroruntime.trace_tests
+
+fn sample() -> neuroruntime.trace.Trace fails { neuroruntime.trace.TraceError } {
+    let t = neuroruntime.trace.Trace.new(7u64, 8u64)
+    let root = t.record_span(neuroruntime.trace.NO_PARENT, "root", 0u64, 100u64, true)?
+    let a = t.record_span(0u64, "load", 10u64, 60u64, true)?
+    let b = t.record_span(0u64, "infer", 80u64, 30u64, false)?
+    let g = t.record_span(2u64, "decode", 90u64, 25u64, true)?
+    let c = t.record_span(0u64, "save", 120u64, 15u64, true)?
+    assert root == 0u64 && a == 1u64 && b == 2u64 && g == 3u64 && c == 4u64
+    t
+}
+
+test "trace recording, lookup, children and aggregates" {
+    let t = sample()?
+    assert t.trace_id == 7u64
+    assert t.span_count() == 5u64
+    assert t.failed_count() == 1u64
+    assert t.total_duration() == 135u64
+    let root = t.span(0u64)?
+    assert root.name == "root" && root.parent_id == neuroruntime.trace.NO_PARENT
+    let infer = t.span(2u64)?
+    assert infer.name == "infer" && infer.parent_id == 0u64 && !infer.ok && infer.trace_id == 7u64
+    let roots = t.children(neuroruntime.trace.NO_PARENT)?
+    assert roots.len() == 1u64 && roots[0] == 0u64
+    let c0 = t.children(0u64)?
+    assert c0.len() == 3u64 && c0[0] == 1u64 && c0[1] == 2u64 && c0[2] == 4u64
+    let c2 = t.children(2u64)?
+    assert c2.len() == 1u64 && c2[0] == 3u64
+    assert t.children(3u64)?.len() == 0u64
+    assert try { t.record_span(9u64, "bad", 0u64, 1u64, true)?; false } catch { neuroruntime.trace.TraceError.ParentNotFound { .. } => true, err => fail err }
+    assert try { t.span(9u64)?; false } catch { neuroruntime.trace.TraceError.SpanNotFound { .. } => true, err => fail err }
+    assert try { t.children(9u64)?; false } catch { neuroruntime.trace.TraceError.SpanNotFound { .. } => true, err => fail err }
+}
+
+test "trace critical path chooses deepest weighted chain with tie-breaks" {
+    let t = sample()?
+    let cp = t.critical_path()
+    assert cp.len() == 2u64 && cp[0] == 0u64 && cp[1] == 1u64
+    let t2 = neuroruntime.trace.Trace.new(9u64, 8u64)
+    let _ = t2.record_span(neuroruntime.trace.NO_PARENT, "r", 0u64, 10u64, true)?
+    let _ = t2.record_span(0u64, "c1", 0u64, 5u64, true)?
+    let _ = t2.record_span(1u64, "g1", 0u64, 20u64, true)?
+    let _ = t2.record_span(0u64, "c2", 10u64, 30u64, true)?
+    let _ = t2.record_span(0u64, "c3", 40u64, 30u64, true)?
+    let cp2 = t2.critical_path()
+    assert cp2.len() == 2u64 && cp2[0] == 0u64 && cp2[1] == 3u64
+    let t3 = neuroruntime.trace.Trace.new(10u64, 4u64)
+    let _ = t3.record_span(neuroruntime.trace.NO_PARENT, "r0", 0u64, 10u64, true)?
+    let _ = t3.record_span(neuroruntime.trace.NO_PARENT, "r1", 0u64, 10u64, true)?
+    let _ = t3.record_span(1u64, "r1c", 0u64, 5u64, true)?
+    let cp3 = t3.critical_path()
+    assert cp3.len() == 2u64 && cp3[0] == 1u64 && cp3[1] == 2u64
+}
+
+test "trace replay sorts by start time and computes depths" {
+    let t = neuroruntime.trace.Trace.new(3u64, 4u64)
+    let _ = t.record_span(neuroruntime.trace.NO_PARENT, "root", 100u64, 20u64, true)?
+    let _ = t.record_span(0u64, "child", 50u64, 10u64, true)?
+    let _ = t.record_span(1u64, "grandchild", 60u64, 5u64, false)?
+    let ev = t.replay()
+    assert ev.len() == 3u64
+    assert ev[0].id == 1u64 && ev[0].start_ns == 50u64 && ev[0].depth == 1u32 && ev[0].ok
+    assert ev[1].id == 2u64 && ev[1].start_ns == 60u64 && ev[1].depth == 2u32 && !ev[1].ok
+    assert ev[2].id == 0u64 && ev[2].start_ns == 100u64 && ev[2].depth == 0u32 && ev[2].ok
+    let s = sample()?
+    let sev = s.replay()
+    assert sev.len() == 5u64
+    assert sev[3].id == 3u64 && sev[3].depth == 2u32
+    assert sev[1].id == 1u64 && sev[1].depth == 1u32
+}
+
+test "trace JSON round trip and structural validation" {
+    let t = sample()?
+    let text = t.to_json()
+    assert text.contains("\"root\"") && text.contains("\"decode\"")
+    let back = neuroruntime.trace.Trace.from_json(text)?
+    assert back.trace_id == 7u64 && back.span_count() == 5u64
+    assert back.failed_count() == 1u64
+    let cp = back.critical_path()
+    assert cp.len() == 2u64 && cp[0] == 0u64 && cp[1] == 1u64
+    assert back.replay().len() == 5u64
+    let bad_id = neuroruntime.trace.Trace {
+        trace_id: 1u64,
+        spans: [neuroruntime.trace.Span { trace_id: 1u64, id: 2u64, parent_id: neuroruntime.trace.NO_PARENT, name: "x", start_ns: 0u64, duration_ns: 1u64, ok: true }],
+    }
+    let bad_id_text = std.json.encode(bad_id)
+    assert try { neuroruntime.trace.Trace.from_json(bad_id_text)?; false } catch { neuroruntime.trace.TraceError.CorruptJson {} => true, err => fail err }
+    let bad_parent = neuroruntime.trace.Trace {
+        trace_id: 1u64,
+        spans: [neuroruntime.trace.Span { trace_id: 1u64, id: 0u64, parent_id: 5u64, name: "y", start_ns: 0u64, duration_ns: 1u64, ok: true }],
+    }
+    let bad_parent_text = std.json.encode(bad_parent)
+    assert try { neuroruntime.trace.Trace.from_json(bad_parent_text)?; false } catch { neuroruntime.trace.TraceError.CorruptJson {} => true, err => fail err }
+}
+
+test "empty trace behaviour" {
+    let t = neuroruntime.trace.Trace.new(0u64, 0u64)
+    assert t.span_count() == 0u64
+    assert t.failed_count() == 0u64
+    assert t.total_duration() == 0u64
+    assert t.critical_path().len() == 0u64
+    assert t.replay().len() == 0u64
+    let back = neuroruntime.trace.Trace.from_json(t.to_json())?
+    assert back.span_count() == 0u64 && back.trace_id == 0u64
+}
+

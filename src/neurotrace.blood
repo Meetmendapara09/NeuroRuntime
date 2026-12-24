@@ -1,0 +1,248 @@
+/// Distributed-trace style span recording for the runtime: parent/child span
+/// trees, failure counts, critical-path extraction, timeline replay and JSON
+/// round-tripping.
+namespace neuroruntime.trace
+
+/// Sentinel `parent_id` for root spans.
+pub const NO_PARENT: u64 = 18_446_744_073_709_551_615u64
+
+/// A single timed operation in a trace tree.
+@derive(std.Json)
+pub struct Span {
+    pub trace_id: u64
+    pub id: u64
+    pub parent_id: u64
+    pub name: str
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub ok: bool
+}
+
+/// Errors raised while recording or reading trace data.
+@derive(std.Eq, std.Show, Copy)
+pub enum TraceError {
+    /// A span referenced a parent that has not been recorded.
+    ParentNotFound { parent_id: u64, spans: u64 },
+    /// A lookup used a span id outside the recorded range.
+    SpanNotFound { id: u64, spans: u64 },
+    /// Decoded JSON did not describe a valid span tree.
+    CorruptJson,
+}
+
+/// One timeline entry produced by `Trace.replay`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ReplayEvent {
+    pub id: u64
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub depth: u32
+    pub ok: bool
+}
+
+/// A trace: a sequence of spans with sequential ids and parent references to
+/// earlier spans (a forest).
+@derive(std.Json)
+pub struct Trace {
+    pub trace_id: u64
+    pub spans: Vec<Span>
+}
+
+/// Creates an empty trace with storage reserved for `capacity` spans.
+pub fn Trace.new(trace_id: u64, capacity: u64) -> Trace {
+    let spans: Vec<Span> = Vec.with_capacity(capacity)
+    Trace { trace_id, spans }
+}
+
+/// Number of recorded spans.
+pub fn Trace.span_count(t: Trace) -> u64 {
+    t.spans.len()
+}
+
+/// Records a span whose parent is `NO_PARENT` or an existing span id; returns
+/// the new sequential span id. Parent ids must already exist, so the recorded
+/// graph is always a forest.
+pub fn Trace.record_span(mut t: Trace, parent_id: u64, name: str, start_ns: u64, duration_ns: u64, ok: bool) -> u64 fails { TraceError } {
+    let spans = t.spans.len()
+    if parent_id != NO_PARENT && parent_id >= spans {
+        fail TraceError.ParentNotFound { parent_id, spans }
+    }
+    let id = spans
+    t.spans.push(Span {
+        trace_id: t.trace_id,
+        id,
+        parent_id,
+        name: name.clone(),
+        start_ns,
+        duration_ns,
+        ok,
+    })
+    id
+}
+
+/// Looks up a span by id.
+pub fn Trace.span(t: Trace, id: u64) -> Span fails { TraceError } {
+    if id >= t.spans.len() {
+        fail TraceError.SpanNotFound { id, spans: t.spans.len() }
+    }
+    t.spans[id].clone()
+}
+
+/// Returns the ids of direct children of `parent_id` (use `NO_PARENT` for
+/// roots).
+pub fn Trace.children(t: Trace, parent_id: u64) -> Vec<u64> fails { TraceError } {
+    let n = t.spans.len()
+    if parent_id != NO_PARENT && parent_id >= n {
+        fail TraceError.SpanNotFound { id: parent_id, spans: n }
+    }
+    let out: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < n {
+        if t.spans[i].parent_id == parent_id {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Count of spans recorded with `ok == false`.
+pub fn Trace.failed_count(t: Trace) -> u64 {
+    let n = 0u64
+    for s in t.spans {
+        if !s.ok {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Latest span end time in the trace (`start_ns + duration_ns`), or 0 when
+/// empty.
+pub fn Trace.total_duration(t: Trace) -> u64 {
+    let latest = 0u64
+    for s in t.spans {
+        let end = s.start_ns.wrapping_add(s.duration_ns)
+        if end > latest {
+            latest = end
+        }
+    }
+    latest
+}
+
+/// Returns the root-to-leaf span id chain maximizing the sum of span
+/// durations. Ties favor the smaller root id and, at each step, the smaller
+/// child id.
+pub fn Trace.critical_path(t: Trace) -> Vec<u64> {
+    let n = t.spans.len()
+    let out: Vec<u64> = Vec.new()
+    if n == 0u64 {
+        return out
+    }
+    let best_sum: Vec<u64> = Vec.with_capacity(n)
+    let next_span: Vec<u64> = Vec.filled(n, NO_PARENT)
+    let i = 0u64
+    while i < n {
+        best_sum.push(t.spans[i].duration_ns)
+        i += 1u64
+    }
+    // Children always have larger ids than their parents, so descending id
+    // order finalizes each child's best chain before updating its parent.
+    let child = n
+    while child > 0u64 {
+        child -= 1u64
+        let p = t.spans[child].parent_id
+        if p != NO_PARENT {
+            let cand = t.spans[p].duration_ns + best_sum[child]
+            if cand > best_sum[p] || (cand == best_sum[p] && child < next_span[p]) {
+                best_sum[p] = cand
+                next_span[p] = child
+            }
+        }
+    }
+    let root = NO_PARENT
+    let r = 0u64
+    while r < n {
+        if t.spans[r].parent_id == NO_PARENT {
+            if root == NO_PARENT || best_sum[r] > best_sum[root] || (best_sum[r] == best_sum[root] && r < root) {
+                root = r
+            }
+        }
+        r += 1u64
+    }
+    if root == NO_PARENT {
+        return out
+    }
+    let cur = root
+    while cur != NO_PARENT {
+        out.push(cur)
+        cur = next_span[cur]
+    }
+    out
+}
+
+/// Builds a chronological replay ordered by `start_ns` then `id`, with tree
+/// depth and outcome attached to each entry.
+pub fn Trace.replay(t: Trace) -> Vec<ReplayEvent> {
+    let n = t.spans.len()
+    let depth: Vec<u32> = std.Vec.filled(n, 0u32)
+    let events: Vec<ReplayEvent> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let pid = t.spans[i].parent_id
+        let start_ns = t.spans[i].start_ns
+        let duration_ns = t.spans[i].duration_ns
+        let ok = t.spans[i].ok
+        let d = if pid == NO_PARENT {
+            0u32
+        } else {
+            if pid < i {
+                depth[pid] + 1u32
+            } else {
+                0u32
+            }
+        }
+        depth[i] = d
+        events.push(ReplayEvent { id: i, start_ns, duration_ns, depth: d, ok })
+        i += 1u64
+    }
+    events.sort_by { a, b =>
+        if a.start_ns < b.start_ns {
+            .Less
+        } else if a.start_ns > b.start_ns {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    events
+}
+
+/// Serializes the trace as JSON.
+pub fn Trace.to_json(t: Trace) -> str {
+    std.json.encode(t)
+}
+
+/// Decodes a trace from JSON and validates sequential ids and parent links.
+/// Malformed JSON falls back to an empty trace before validation.
+pub fn Trace.from_json(text: str) -> Trace fails { TraceError } {
+    let empty: Vec<Span> = Vec.with_capacity(0u64)
+    let decoded = std.json.decode<Trace>(text) ?? Trace { trace_id: 0u64, spans: empty }
+    let n = decoded.spans.len()
+    let i = 0u64
+    while i < n {
+        if decoded.spans[i].id != i {
+            fail TraceError.CorruptJson
+        }
+        let p = decoded.spans[i].parent_id
+        if p != NO_PARENT && p >= i {
+            fail TraceError.CorruptJson
+        }
+        i += 1u64
+    }
+    decoded
+}
+

@@ -1,0 +1,484 @@
+/// Dense row-major `f32` tensors with BLAS-backed linear algebra.
+///
+/// `Tensor` is the numerical substrate shared by the graph, memory and bridge
+/// modules. Linear algebra delegates to `pkg/blas` (`blas.Blas`), so the same
+/// runtime code can run on the pure-Blood reference provider (`blas.Ref`) or on
+/// a native CBLAS provider where available.
+///
+/// Shape invariants are checked at construction and on every shape-sensitive
+/// operation; a `Tensor` always holds `shape.iter().product()` elements.
+namespace neuroruntime.tensor
+
+/// Errors raised by tensor construction, validation and serialization.
+@derive(std.Eq, std.Show, Copy)
+pub enum TensorError {
+    /// A shape must contain at least one dimension.
+    EmptyShape,
+    /// A dimension was zero; first version tensors are non-empty.
+    ZeroDimension,
+    /// An axis count or total element count overflowed `u64`.
+    DimensionOverflow,
+    /// The supplied data length did not match the shape's element count.
+    ElementCount { expected: u64, actual: u64 },
+    /// An operation expected a different tensor rank.
+    Rank { expected: u64, actual: u64 },
+    /// Two tensor shapes disagreed along an axis.
+    ShapeMismatch { axis: u64, left: u64, right: u64 },
+    /// A serialized tensor buffer was malformed or truncated.
+    InvalidEncoding,
+}
+
+/// A dense row-major `f32` tensor.
+pub struct Tensor {
+    pub shape: Vec<u64>
+    pub data: Vec<f32>
+}
+
+/// Little-endian magic bytes for a serialized tensor ("NRT1").
+pub const TENSOR_MAGIC: u32 = 0x3154524Eu32
+
+/// The first version supports ranks up to this bound in serialized form.
+pub const MAX_RANK: u64 = 64u64
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { TensorError } {
+    try {
+        a.checked_mul(b)?
+    } catch {
+        std.Overflow {} => fail TensorError.DimensionOverflow
+    }
+}
+
+/// Computes the number of elements described by a non-empty shape.
+pub fn numel_of(shape: [u64]) -> u64 fails { TensorError } {
+    if shape.len() == 0u64 {
+        fail TensorError.EmptyShape
+    }
+    let total: u64 = 1u64
+    for d in shape {
+        if d == 0u64 {
+            fail TensorError.ZeroDimension
+        }
+        total = checked_mul(total, d)?
+    }
+    total
+}
+
+priv fn checked_shape(shape: [u64]) -> Vec<u64> fails { TensorError } {
+    let _ = numel_of(shape)?
+    std.slice.to_vec(shape)
+}
+
+/// Creates a zero-filled tensor with the given shape.
+pub fn zeros(shape: [u64]) -> Tensor fails { TensorError } {
+    let n = numel_of(shape)?
+    let data: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    Tensor { shape: checked_shape(shape)?, data }
+}
+
+/// Creates a tensor filled with `value`.
+pub fn filled(shape: [u64], value: f32) -> Tensor fails { TensorError } {
+    let n = numel_of(shape)?
+    let data: Vec<f32> = std.Vec.filled(n, value)
+    Tensor { shape: checked_shape(shape)?, data }
+}
+
+/// Copies a slice into a tensor with the given shape.
+pub fn from_slice(shape: [u64], data: [f32]) -> Tensor fails { TensorError } {
+    let n = numel_of(shape)?
+    if data.len() != n {
+        fail TensorError.ElementCount { expected: n, actual: data.len() }
+    }
+    Tensor { shape: checked_shape(shape)?, data: std.slice.to_vec(data) }
+}
+
+/// Takes ownership of a vector of values as a tensor with the given shape.
+pub fn from_vec(shape: [u64], move data: Vec<f32>) -> Tensor fails { TensorError } {
+    let n = numel_of(shape)?
+    if data.len() != n {
+        fail TensorError.ElementCount { expected: n, actual: data.len() }
+    }
+    Tensor { shape: checked_shape(shape)?, data }
+}
+
+/// Builds a rank-1 tensor from a slice.
+pub fn vector(data: [f32]) -> Tensor {
+    Tensor { shape: [data.len()], data: std.slice.to_vec(data) }
+}
+
+/// Builds a rank-2 tensor from row-major data.
+pub fn matrix(rows: u64, cols: u64, data: [f32]) -> Tensor fails { TensorError } {
+    from_slice([rows, cols], data)?
+}
+
+/// Builds a rank-0 scalar tensor.
+pub fn scalar(value: f32) -> Tensor {
+    Tensor { shape: [], data: [value] }
+}
+
+/// Rank (number of axes) of the tensor.
+pub fn Tensor.rank(t: Tensor) -> u64 {
+    t.shape.len()
+}
+
+/// Total number of stored elements.
+pub fn Tensor.numel(t: Tensor) -> u64 {
+    t.data.len()
+}
+
+/// Borrows the flat element slice.
+pub fn Tensor.flat(t: Tensor) -> [f32] {
+    t.data
+}
+
+/// Returns the element at a flat index, or `None` when out of bounds.
+pub fn Tensor.get(t: Tensor, index: u64) -> Option<f32> {
+    if index >= t.data.len() {
+        .None
+    } else {
+        .Some(t.data[index])
+    }
+}
+
+/// Returns a row-major matrix element; traps when the tensor is not 2-D or the
+/// index is out of bounds.
+pub fn Tensor.get2(t: Tensor, row: u64, col: u64) -> f32 {
+    t.data[row * t.shape[1] + col]
+}
+
+priv fn require_rank(t: Tensor, expected: u64) fails { TensorError } {
+    if t.rank() != expected {
+        fail TensorError.Rank { expected, actual: t.rank() }
+    }
+}
+
+priv fn require_vector(t: Tensor) fails { TensorError } {
+    require_rank(t, 1u64)?
+}
+
+priv fn require_matrix(t: Tensor) fails { TensorError } {
+    require_rank(t, 2u64)?
+}
+
+priv fn require_same_shape(a: Tensor, b: Tensor) fails { TensorError } {
+    if a.rank() != b.rank() {
+        fail TensorError.Rank { expected: a.rank(), actual: b.rank() }
+    }
+    let i = 0u64
+    while i < a.rank() {
+        if a.shape[i] != b.shape[i] {
+            fail TensorError.ShapeMismatch { axis: i, left: a.shape[i], right: b.shape[i] }
+        }
+        i += 1u64
+    }
+}
+
+priv fn require_same_len(a: Tensor, b: Tensor) fails { TensorError } {
+    if a.data.len() != b.data.len() {
+        fail TensorError.ElementCount { expected: a.data.len(), actual: b.data.len() }
+    }
+}
+
+/// Elementwise sum of two same-shaped tensors.
+pub fn add(a: Tensor, b: Tensor) -> Tensor fails { TensorError } {
+    require_same_shape(a, b)?
+    let out: Vec<f32> = Vec.with_capacity(a.data.len())
+    for i in 0u64..a.data.len() {
+        out.push(a.data[i] + b.data[i])
+    }
+    Tensor { shape: a.shape.clone(), data: out }
+}
+
+/// Elementwise difference `a - b`.
+pub fn sub(a: Tensor, b: Tensor) -> Tensor fails { TensorError } {
+    require_same_shape(a, b)?
+    let out: Vec<f32> = Vec.with_capacity(a.data.len())
+    for i in 0u64..a.data.len() {
+        out.push(a.data[i] - b.data[i])
+    }
+    Tensor { shape: a.shape.clone(), data: out }
+}
+
+/// Elementwise Hadamard product.
+pub fn mul(a: Tensor, b: Tensor) -> Tensor fails { TensorError } {
+    require_same_shape(a, b)?
+    let out: Vec<f32> = Vec.with_capacity(a.data.len())
+    for i in 0u64..a.data.len() {
+        out.push(a.data[i] * b.data[i])
+    }
+    Tensor { shape: a.shape.clone(), data: out }
+}
+
+/// Scales every element by `alpha`.
+pub fn scale(t: Tensor, alpha: f32) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(t.data.len())
+    for i in 0u64..t.data.len() {
+        out.push(t.data[i] * alpha)
+    }
+    Tensor { shape: t.shape.clone(), data: out }
+}
+
+/// Elementwise `a + alpha * b` for same-shaped tensors.
+pub fn axpy(a: Tensor, b: Tensor, alpha: f32) -> Tensor fails { TensorError } {
+    require_same_shape(a, b)?
+    let out: Vec<f32> = Vec.with_capacity(a.data.len())
+    for i in 0u64..a.data.len() {
+        out.push(a.data[i] + alpha * b.data[i])
+    }
+    Tensor { shape: a.shape.clone(), data: out }
+}
+
+/// Rectified linear unit, elementwise.
+pub fn relu(t: Tensor) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(t.data.len())
+    for i in 0u64..t.data.len() {
+        let x = t.data[i]
+        out.push(if x > 0.0f32 { x } else { 0.0f32 })
+    }
+    Tensor { shape: t.shape.clone(), data: out }
+}
+
+/// Logistic sigmoid, elementwise.
+pub fn sigmoid(t: Tensor) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(t.data.len())
+    for i in 0u64..t.data.len() {
+        let x = t.data[i]
+        out.push(1.0f32 / (1.0f32 + std.f32.exp(-x)))
+    }
+    Tensor { shape: t.shape.clone(), data: out }
+}
+
+/// Numerically stable softmax over a rank-1 tensor.
+pub fn softmax(t: Tensor) -> Tensor fails { TensorError } {
+    require_vector(t)?
+    if t.data.len() == 0u64 {
+        fail TensorError.ZeroDimension
+    }
+    let best = t.data[0]
+    for i in 1u64..t.data.len() {
+        if t.data[i] > best {
+            best = t.data[i]
+        }
+    }
+    let exps: Vec<f32> = Vec.with_capacity(t.data.len())
+    let sum: f32 = 0.0f32
+    for i in 0u64..t.data.len() {
+        let e = std.f32.exp(t.data[i] - best)
+        exps.push(e)
+        sum += e
+    }
+    for e in mut exps {
+        e = e / sum
+    }
+    Tensor { shape: t.shape.clone(), data: exps }
+}
+
+/// Index of the largest flat element, or `None` for an empty tensor.
+pub fn argmax(t: Tensor) -> Option<u64> {
+    if t.data.len() == 0u64 {
+        return .None
+    }
+    let best_i = 0u64
+    let best = t.data[0]
+    for i in 1u64..t.data.len() {
+        if t.data[i] > best {
+            best = t.data[i]
+            best_i = i
+        }
+    }
+    .Some(best_i)
+}
+
+/// Inner product of two same-length vectors, delegated to BLAS `sdot`.
+pub fn dot(a: Tensor, b: Tensor) -> f32 needs { blas.Blas } fails { TensorError, blas.Error } {
+    require_vector(a)?
+    require_vector(b)?
+    require_same_len(a, b)?
+    blas.Blas.sdot(a.data.len(), a.data, 1u64, b.data, 1u64)?
+}
+
+/// Euclidean norm of a vector, delegated to BLAS `snrm2`.
+pub fn norm(a: Tensor) -> f32 needs { blas.Blas } fails { TensorError, blas.Error } {
+    require_vector(a)?
+    blas.Blas.snrm2(a.data.len(), a.data, 1u64)?
+}
+
+/// Cosine similarity of two same-length vectors.
+pub fn cosine_similarity(a: Tensor, b: Tensor) -> f32 needs { blas.Blas } fails { TensorError, blas.Error } {
+    require_vector(a)?
+    require_vector(b)?
+    require_same_len(a, b)?
+    let na = blas.Blas.snrm2(a.data.len(), a.data, 1u64)?
+    let nb = blas.Blas.snrm2(b.data.len(), b.data, 1u64)?
+    if na == 0.0f32 || nb == 0.0f32 {
+        return 0.0f32
+    }
+    let d = blas.Blas.sdot(a.data.len(), a.data, 1u64, b.data, 1u64)?
+    d / (na * nb)
+}
+
+/// Returns `(rows, cols, inner)` after validating a matrix product.
+priv fn product_shape(a: Tensor, b: Tensor) -> (u64, u64, u64) fails { TensorError } {
+    require_matrix(a)?
+    require_matrix(b)?
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let k2 = b.shape[0]
+    let n = b.shape[1]
+    if k != k2 {
+        fail TensorError.ShapeMismatch { axis: 1u64, left: k, right: k2 }
+    }
+    (m, n, k)
+}
+
+/// Row-major matrix product `a * b` into a caller-provided output slice.
+///
+/// `c` must hold at least `m * n` floats; it is overwritten with the product.
+pub fn matmul_into(a: Tensor, b: Tensor, mut c: [f32]) needs { blas.Blas } fails { TensorError, blas.Error } {
+    let (m, n, k) = product_shape(a, b)?
+    let need = checked_mul(m, n)?
+    if c.len() < need {
+        fail TensorError.ElementCount { expected: need, actual: c.len() }
+    }
+    blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a.data, k, b.data, n, 0.0f32, mut c, n)?
+}
+
+/// Row-major matrix product `a * b` (`m x k` times `k x n`), via BLAS `sgemm`.
+pub fn matmul(a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { TensorError, blas.Error } {
+    let (m, n, _) = product_shape(a, b)?
+    let out: Vec<f32> = std.Vec.filled(checked_mul(m, n)?, 0.0f32)
+    matmul_into(a, b, mut out)?
+    Tensor { shape: [m, n], data: out }
+}
+
+/// Matrix-vector product `a * x` (`m x n` times `n`), via BLAS `sgemv`.
+pub fn matvec(a: Tensor, x: Tensor) -> Tensor needs { blas.Blas } fails { TensorError, blas.Error } {
+    require_matrix(a)?
+    require_vector(x)?
+    let m = a.shape[0]
+    let n = a.shape[1]
+    if n != x.data.len() {
+        fail TensorError.ShapeMismatch { axis: 1u64, left: n, right: x.data.len() }
+    }
+    let out: Vec<f32> = std.Vec.filled(m, 0.0f32)
+    blas.Blas.sgemv(.NoTrans, m, n, 1.0f32, a.data, n, x.data, 1u64, 0.0f32, mut out, 1u64)?
+    Tensor { shape: [m], data: out }
+}
+
+/// In-place `y := alpha * x + y` for two same-length vectors, via BLAS `saxpy`.
+pub fn axpy_into(alpha: f32, x: Tensor, mut y: [f32]) needs { blas.Blas } fails { TensorError, blas.Error } {
+    require_vector(x)?
+    if y.len() < x.data.len() {
+        fail TensorError.ElementCount { expected: x.data.len(), actual: y.len() }
+    }
+    blas.Blas.saxpy(x.data.len(), alpha, x.data, 1u64, mut y, 1u64)?
+}
+
+/// Matrix transpose for a rank-2 tensor.
+pub fn transpose(a: Tensor) -> Tensor fails { TensorError } {
+    require_matrix(a)?
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let out: Vec<f32> = std.Vec.filled(checked_mul(rows, cols)?, 0.0f32)
+    let r = 0u64
+    while r < rows {
+        let c = 0u64
+        while c < cols {
+            out[c * rows + r] = a.data[r * cols + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    Tensor { shape: [cols, rows], data: out }
+}
+
+/// Renders a tensor shape as `[d0, d1, ...]`.
+pub fn shape_text(t: Tensor) -> str {
+    let s = "["
+    for i in 0u64..t.shape.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push_u64(t.shape[i])
+    }
+    s.push("]")
+    s
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    read_u32_le(bytes, at).to_u64() | (read_u32_le(bytes, at + 4u64).to_u64() << 32u64)
+}
+
+/// Serializes a tensor to little-endian bytes (`NRT1` header, shape, raw f32 bits).
+pub fn to_bytes(t: Tensor) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(TENSOR_MAGIC)
+    out.push_u32_le(t.shape.len().to_u32())
+    out.push_u64_le(t.data.len())
+    for d in t.shape {
+        out.push_u64_le(d)
+    }
+    for x in t.data {
+        out.push_u32_le(x.to_bits())
+    }
+    out
+}
+
+/// Parses bytes produced by `to_bytes`.
+pub fn from_bytes(bytes: [u8]) -> Tensor fails { TensorError } {
+    if bytes.len() < 16u64 {
+        fail TensorError.InvalidEncoding
+    }
+    if read_u32_le(bytes, 0u64) != TENSOR_MAGIC {
+        fail TensorError.InvalidEncoding
+    }
+    let rank_declared = read_u32_le(bytes, 4u64).to_u64()
+    if rank_declared == 0u64 || rank_declared > MAX_RANK {
+        fail TensorError.InvalidEncoding
+    }
+    let count_declared = read_u64_le(bytes, 8u64)
+    let dims_end = 16u64 + rank_declared * 8u64
+    if bytes.len() < dims_end {
+        fail TensorError.InvalidEncoding
+    }
+    let shape: Vec<u64> = Vec.with_capacity(rank_declared)
+    let product: u64 = 1u64
+    let i = 0u64
+    while i < rank_declared {
+        let d = read_u64_le(bytes, 16u64 + i * 8u64)
+        if d == 0u64 {
+            fail TensorError.ZeroDimension
+        }
+        product = checked_mul(product, d)?
+        shape.push(d)
+        i += 1u64
+    }
+    if product != count_declared {
+        fail TensorError.ElementCount { expected: product, actual: count_declared }
+    }
+    let data_bytes = checked_mul(count_declared, 4u64)?
+    let expected_len = try {
+        dims_end.checked_add(data_bytes)?
+    } catch {
+        std.Overflow {} => fail TensorError.DimensionOverflow
+    }
+    if bytes.len() != expected_len {
+        fail TensorError.InvalidEncoding
+    }
+    let data: Vec<f32> = Vec.with_capacity(count_declared)
+    let j = 0u64
+    while j < count_declared {
+        data.push(std.f32.from_bits(read_u32_le(bytes, dims_end + j * 4u64)))
+        j += 1u64
+    }
+    Tensor { shape, data }
+}
+
+
+

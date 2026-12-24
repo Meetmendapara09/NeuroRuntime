@@ -1,0 +1,17 @@
+.blood/
+.tmp/
+.scratch/
+__pycache__/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.o
+*.obj
+*.so
+*.dylib
+/neuroruntime
+bench/rust/target/
+bridge/cpp/demo.exe
+build/

@@ -1,0 +1,11 @@
+Package {
+    name: "neuroruntime"
+    version: "0.1.0"
+    src: "src"
+    entry: "neuroruntime.main"
+    deps: [Dep { name: "blas", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["nr_*"]
+        common: Link { c_sources: ["bridge/cuda/nr_cuda.c"] }
+    }
+}

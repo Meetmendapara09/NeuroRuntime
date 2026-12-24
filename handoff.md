@@ -6,8 +6,8 @@ A first version of **NeuroRuntime**, a systems runtime for brain-inspired / auto
 ## Status
 - [x] Project scaffold (`package.blood`, `.gitignore`, `bridge/cuda/nr_cuda.c` CUDA driver shim)
 - [x] `src/neurotensor.blood` + tests (8 tests green)
-- [ ] `src/neurograph.blood`
-- [ ] `src/neuromemory.blood`
+- [x] `src/neurograph.blood` + tests (6 tests green)
+- [x] `src/neuromemory.blood` + tests (6 tests green; `MemoryStore.save` / `MemoryStore.load_from`, binary `NRM1`)
 - [ ] `src/neuroscheduler.blood`
 - [ ] `src/neurotrace.blood`
 - [ ] `src/neurobridge.blood`
@@ -25,6 +25,7 @@ A first version of **NeuroRuntime**, a systems runtime for brain-inspired / auto
 - FFI: slice params without `@ptr` pass `(ptr, len)`; `@ptr` passes only pointer. `@export` names must match `ffi.symbols` patterns.
 
 ## Next steps
-1. Implement `src/neurograph.blood` + tests (Edge/Graph, add_edge, bfs_distances, dijkstra, topological_sort, pagerank, spmv; BLAS sgemv for spmv).
-2. NeuroMemory, NeuroScheduler, NeuroTrace, NeuroBridge, then `main.blood` CLI and benches.
+1. Implement `src/neuroscheduler.blood` + tests (TaskSpec, Scheduler.add_task, plan -> waves/order, priority ordering, cycle errors, cycle-safe parallel execute with PoolTasks).
+2. NeuroTrace, NeuroBridge, main CLI, benches, bridges, benchmarks.
 3. Bridges, benchmarks, docs; commit/push incrementally.
+

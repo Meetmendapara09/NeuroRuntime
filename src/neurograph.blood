@@ -1,0 +1,294 @@
+/// Sparse directed weighted graphs: traversal, topological scheduling orders,
+/// shortest paths, PageRank and sparse matrix-vector products.
+///
+/// Graphs are adjacency-list structures with `u32` node indices, matching the
+/// edge endpoints used by `NeuroTensor` vectors and the bridge wire format.
+namespace neuroruntime.graph
+
+/// An unchecked adjacency entry: a destination node and edge weight.
+@derive(Copy)
+pub struct Edge {
+    pub to: u32
+    pub weight: f32
+}
+
+/// Description of an edge used to build a graph from a flat list.
+@derive(Copy)
+pub struct EdgeSpec {
+    pub from: u64
+    pub to: u64
+    pub weight: f32
+}
+
+/// Errors raised by graph construction and algorithms.
+@derive(std.Eq, std.Show, Copy)
+pub enum GraphError {
+    /// Node counts must be in `1..=MAX_NODES`.
+    InvalidNodeCount,
+    /// A node index was outside `0..nodes`.
+    NodeOutOfRange { node: u64, nodes: u64 },
+    /// An adjacency list or work buffer was smaller than `nodes`.
+    WorkBufferTooSmall { expected: u64, actual: u64 },
+    /// A shortest-path input contained a negative edge weight.
+    NegativeWeight,
+    /// The graph has a directed cycle; topological order is undefined.
+    Cycle,
+    /// The PageRank damping factor must lie in `[0, 1)`.
+    InvalidDamping,
+}
+
+/// Largest supported node count (adjacency targets are `u32`).
+pub const MAX_NODES: u64 = 4_294_967_295u64
+
+/// A directed weighted graph.
+pub struct Graph {
+    pub nodes: u64
+    pub adjacency: Vec<Vec<Edge>>
+}
+
+/// Creates an empty graph with `nodes` nodes.
+pub fn Graph.new(nodes: u64) -> Graph fails { GraphError } {
+    if nodes == 0u64 || nodes > MAX_NODES {
+        fail GraphError.InvalidNodeCount
+    }
+    let adjacency: Vec<Vec<Edge>> = std.Vec.filled(nodes, Vec.new())
+    Graph { nodes, adjacency }
+}
+
+/// Builds a graph from a flat list of edge specifications.
+pub fn Graph.from_edges(nodes: u64, specs: [EdgeSpec]) -> Graph fails { GraphError } {
+    let g = Graph.new(nodes)?
+    for spec in specs {
+        g.add_edge(spec.from, spec.to, spec.weight)?
+    }
+    g
+}
+
+priv fn require_node(g: Graph, node: u64) fails { GraphError } {
+    if node >= g.nodes {
+        fail GraphError.NodeOutOfRange { node, nodes: g.nodes }
+    }
+}
+
+/// Appends a directed edge `from -> to` with the given weight.
+pub fn Graph.add_edge(mut g: Graph, from: u64, to: u64, weight: f32) fails { GraphError } {
+    require_node(g, from)?
+    require_node(g, to)?
+    g.adjacency[from].push(Edge { to: to.to_u32(), weight })
+}
+
+/// Number of directed edges in the graph.
+pub fn edge_count(g: Graph) -> u64 {
+    let total = 0u64
+    for adj in g.adjacency {
+        total += adj.len()
+    }
+    total
+}
+
+/// Number of outgoing edges from a node.
+pub fn out_degree(g: Graph, node: u64) -> u64 fails { GraphError } {
+    require_node(g, node)?
+    g.adjacency[node].len()
+}
+
+/// Borrows the outgoing edges of a node.
+pub fn neighbors(g: Graph, node: u64) -> [Edge] fails { GraphError } {
+    require_node(g, node)?
+    g.adjacency[node]
+}
+
+/// Shared BFS core: writes hop distances and the BFS queue into caller buffers.
+///
+/// Returns the number of reachable nodes (including the source). Unreachable
+/// nodes hold `std.u64.MAX` in `dist`.
+pub fn bfs_into(g: Graph, source: u64, mut dist: [u64], mut queue: [u64]) -> u64 fails { GraphError } {
+    require_node(g, source)?
+    if dist.len() < g.nodes {
+        fail GraphError.WorkBufferTooSmall { expected: g.nodes, actual: dist.len() }
+    }
+    if queue.len() < g.nodes {
+        fail GraphError.WorkBufferTooSmall { expected: g.nodes, actual: queue.len() }
+    }
+    std.slice.fill(mut dist, std.u64.MAX)
+    dist[source] = 0u64
+    queue[0] = source
+    let head = 0u64
+    let tail = 1u64
+    while head < tail {
+        let u = queue[head]
+        head += 1u64
+        let next_hop = dist[u] + 1u64
+        for e in g.adjacency[u] {
+            let v = e.to.to_u64()
+            if dist[v] == std.u64.MAX {
+                dist[v] = next_hop
+                queue[tail] = v
+                tail += 1u64
+            }
+        }
+    }
+    tail
+}
+
+/// Breadth-first hop distances from `source`; unreachable nodes are `std.u64.MAX`.
+pub fn bfs_distances(g: Graph, source: u64) -> Vec<u64> fails { GraphError } {
+    let dist: Vec<u64> = std.Vec.filled(g.nodes, std.u64.MAX)
+    let queue: Vec<u64> = std.Vec.filled(g.nodes, 0u64)
+    let _ = bfs_into(g, source, mut dist, mut queue)?
+    dist
+}
+
+/// Kahn topological sort. Returns a node order where every edge points forward,
+/// or `GraphError.Cycle` when the graph is cyclic.
+pub fn topological_sort(g: Graph) -> Vec<u64> fails { GraphError } {
+    let indegree: Vec<u64> = std.Vec.filled(g.nodes, 0u64)
+    for u in 0u64..g.nodes {
+        for e in g.adjacency[u] {
+            indegree[e.to.to_u64()] += 1u64
+        }
+    }
+    let ready: Vec<u64> = Vec.with_capacity(g.nodes)
+    for u in 0u64..g.nodes {
+        if indegree[u] == 0u64 {
+            ready.push(u)
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(g.nodes)
+    let head = 0u64
+    while head < ready.len() {
+        let u = ready[head]
+        head += 1u64
+        order.push(u)
+        for e in g.adjacency[u] {
+            let v = e.to.to_u64()
+            indegree[v] -= 1u64
+            if indegree[v] == 0u64 {
+                ready.push(v)
+            }
+        }
+    }
+    if order.len() != g.nodes {
+        fail GraphError.Cycle
+    }
+    order
+}
+
+/// Single-source shortest path lengths over non-negative weights (Dijkstra).
+///
+/// Unreachable nodes hold `std.f32.INFINITY`. The first version uses a linear
+/// scan for the next minimum, O(V^2 + E), which is ample for runtime-sized
+/// graphs; weights must be finite and non-negative.
+pub fn dijkstra(g: Graph, source: u64) -> Vec<f32> fails { GraphError } {
+    require_node(g, source)?
+    let dist: Vec<f32> = std.Vec.filled(g.nodes, std.f32.INFINITY)
+    let visited: Vec<bool> = std.Vec.filled(g.nodes, false)
+    dist[source] = 0.0f32
+    let settled = 0u64
+    while settled < g.nodes {
+        let u = g.nodes
+        let best = std.f32.INFINITY
+        let i = 0u64
+        while i < g.nodes {
+            if !visited[i] && dist[i] < best {
+                best = dist[i]
+                u = i
+            }
+            i += 1u64
+        }
+        if u == g.nodes {
+            break
+        }
+        visited[u] = true
+        for e in g.adjacency[u] {
+            if e.weight < 0.0f32 {
+                fail GraphError.NegativeWeight
+            }
+            let v = e.to.to_u64()
+            let candidate = dist[u] + e.weight
+            if candidate < dist[v] {
+                dist[v] = candidate
+            }
+        }
+        settled += 1u64
+    }
+    dist
+}
+
+/// Power-iteration PageRank.
+///
+/// `damping` must be in `[0, 1)` (set it on the `@resource` row like any other
+/// effect). Dangling nodes spread their rank uniformly across all nodes;
+/// parallel edges are treated as repeated links, as in standard PageRank.
+/// Returns one score per node, normalized to sum to approximately 1.
+pub fn pagerank(g: Graph, damping: f32, iterations: u64) -> Vec<f32> fails { GraphError } {
+    if g.nodes == 0u64 {
+        fail GraphError.InvalidNodeCount
+    }
+    if !(damping >= 0.0f32 && damping < 1.0f32) {
+        fail GraphError.InvalidDamping
+    }
+    let n = g.nodes
+    let inv_n = 1.0f32 / n.to_f32()
+    let rank: Vec<f32> = std.Vec.filled(n, inv_n)
+    let next: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    let it = 0u64
+    while it < iterations {
+        std.slice.fill(mut next, 0.0f32)
+        let dangling = 0.0f32
+        for u in 0u64..n {
+            let deg = g.adjacency[u].len()
+            if deg == 0u64 {
+                dangling += rank[u]
+            } else {
+                let share = rank[u] / deg.to_f32()
+                for e in g.adjacency[u] {
+                    next[e.to.to_u64()] += share
+                }
+            }
+        }
+        let base = (1.0f32 - damping) * inv_n + damping * dangling * inv_n
+        let v = 0u64
+        while v < n {
+            rank[v] = base + damping * next[v]
+            v += 1u64
+        }
+        it += 1u64
+    }
+    rank
+}
+
+/// Sparse matrix-vector product using the adjacency matrix:
+/// `y[u] = sum_{u -> v} weight * x[v]`.
+///
+/// Requires `x.len()` and `y.len()` to be at least `g.nodes`; the first
+/// `g.nodes` entries of `y` are overwritten.
+pub fn spmv_into(g: Graph, x: [f32], mut y: [f32]) fails { GraphError } {
+    if x.len() < g.nodes {
+        fail GraphError.WorkBufferTooSmall { expected: g.nodes, actual: x.len() }
+    }
+    if y.len() < g.nodes {
+        fail GraphError.WorkBufferTooSmall { expected: g.nodes, actual: y.len() }
+    }
+    for u in 0u64..g.nodes {
+        let acc = 0.0f32
+        for e in g.adjacency[u] {
+            acc += e.weight * x[e.to.to_u64()]
+        }
+        y[u] = acc
+    }
+}
+
+/// Sparse adjacency-matrix times dense vector, returning a rank-1 tensor.
+pub fn spmv(g: Graph, x: neuroruntime.tensor.Tensor) -> neuroruntime.tensor.Tensor fails { GraphError, neuroruntime.tensor.TensorError } {
+    if x.rank() != 1u64 {
+        fail neuroruntime.tensor.TensorError.Rank { expected: 1u64, actual: x.rank() }
+    }
+    if x.data.len() != g.nodes {
+        fail neuroruntime.tensor.TensorError.ShapeMismatch { axis: 0u64, left: g.nodes, right: x.data.len() }
+    }
+    let y: Vec<f32> = std.Vec.filled(g.nodes, 0.0f32)
+    spmv_into(g, x.data, mut y)?
+    neuroruntime.tensor.Tensor { shape: [g.nodes], data: y }
+}
+

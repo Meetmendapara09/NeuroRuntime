@@ -1,0 +1,363 @@
+/// Associative memory store for embeddings: insertion, cosine retrieval,
+/// reinforcement/pruning and a compact binary persistence format (`NRM1`).
+///
+/// A `MemoryStore` keeps a fixed embedding dimension and orders retrieval hits
+/// by descending cosine similarity, breaking ties by ascending record id so
+/// results are deterministic across providers and runs.
+namespace neuroruntime.memory
+
+/// A single stored memory: text, metadata and its dense embedding.
+pub struct MemoryRecord {
+    pub id: u64
+    pub content: str
+    pub tag: str
+    pub importance: f32
+    pub access_count: u64
+    pub created_ns: u64
+    pub embedding: neuroruntime.tensor.Tensor
+}
+
+/// A ranked retrieval hit: record id, store position and cosine score.
+@derive(Copy)
+pub struct MemoryHit {
+    pub id: u64
+    pub index: u64
+    pub score: f32
+}
+
+/// Aggregate statistics over a store.
+@derive(Copy)
+pub struct MemoryStats {
+    pub records: u64
+    pub dimension: u64
+    pub total_accesses: u64
+    pub mean_importance: f32
+}
+
+/// Errors raised by memory store operations and persistence parsing.
+@derive(std.Eq, std.Show, Copy)
+pub enum MemoryError {
+    /// Embedding dimensions must be positive.
+    EmptyEmbedding,
+    /// A record embedding or query did not match the store dimension.
+    DimensionMismatch { expected: u64, actual: u64 },
+    /// No record with the requested id exists.
+    NotFound { id: u64 },
+    /// A serialized store buffer was malformed or truncated.
+    CorruptStore,
+}
+
+/// Little-endian magic bytes for a serialized memory store ("NRM1").
+pub const STORE_MAGIC: u32 = 0x314D524Eu32
+
+/// Binary format version written by `to_bytes`.
+pub const STORE_VERSION: u32 = 1u32
+
+/// An in-memory embedding store.
+pub struct MemoryStore {
+    pub dimension: u64
+    pub records: Vec<MemoryRecord>
+    pub next_id: u64
+}
+
+/// Creates an empty store for embeddings of length `dimension`.
+pub fn MemoryStore.new(dimension: u64) -> MemoryStore fails { MemoryError } {
+    if dimension == 0u64 {
+        fail MemoryError.EmptyEmbedding
+    }
+    let records: Vec<MemoryRecord> = Vec.new()
+    MemoryStore { dimension, records, next_id: 0u64 }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+priv fn find_index(s: MemoryStore, id: u64) -> Option<u64> {
+    for i in 0u64..s.records.len() {
+        if s.records[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Number of stored records.
+pub fn MemoryStore.record_count(s: MemoryStore) -> u64 {
+    s.records.len()
+}
+
+/// Whether a record with `id` exists.
+pub fn MemoryStore.has(s: MemoryStore, id: u64) -> bool {
+    find_index(s, id) is .Some(_)
+}
+
+/// Inserts a record with a fresh id and returns that id.
+///
+/// The embedding must be rank-1 with length `dimension`; importance is clamped
+/// to `[0, 1]`.
+pub fn MemoryStore.insert(mut s: MemoryStore, content: str, tag: str, embedding: neuroruntime.tensor.Tensor, importance: f32) -> u64 fails { MemoryError } {
+    if embedding.rank() != 1u64 {
+        fail MemoryError.DimensionMismatch { expected: s.dimension, actual: embedding.data.len() }
+    }
+    if embedding.data.len() != s.dimension {
+        fail MemoryError.DimensionMismatch { expected: s.dimension, actual: embedding.data.len() }
+    }
+    let id = s.next_id
+    let created_ns = std.perf.now_ns()
+    s.records.push(MemoryRecord {
+        id,
+        content: content.clone(),
+        tag: tag.clone(),
+        importance: clamp01(importance),
+        access_count: 0u64,
+        created_ns,
+        embedding: embedding.clone(),
+    })
+    s.next_id += 1u64
+    id
+}
+
+/// Retrieves the top-`k` records by cosine similarity to `query`.
+///
+/// Ties are ordered by ascending id. Returns at most `k` hits; `k == 0` or an
+/// empty store yields an empty vector. Query dimension must match the store.
+pub fn MemoryStore.retrieve(s: MemoryStore, query: neuroruntime.tensor.Tensor, k: u64) -> Vec<MemoryHit> needs { blas.Blas } fails { MemoryError, blas.Error } {
+    if query.rank() != 1u64 || query.data.len() != s.dimension {
+        fail MemoryError.DimensionMismatch { expected: s.dimension, actual: query.data.len() }
+    }
+    let hits: Vec<MemoryHit> = Vec.with_capacity(s.records.len())
+    if k == 0u64 || s.records.len() == 0u64 {
+        return hits
+    }
+    let qnorm = blas.Blas.snrm2(query.data.len(), query.data, 1u64)?
+    let i = 0u64
+    while i < s.records.len() {
+        let score = if qnorm == 0.0f32 {
+            0.0f32
+        } else {
+            let rnorm = blas.Blas.snrm2(s.dimension, s.records[i].embedding.data, 1u64)?
+            if rnorm == 0.0f32 {
+                0.0f32
+            } else {
+                let d = blas.Blas.sdot(s.dimension, query.data, 1u64, s.records[i].embedding.data, 1u64)?
+                d / (qnorm * rnorm)
+            }
+        }
+        hits.push(MemoryHit { id: s.records[i].id, index: i, score })
+        i += 1u64
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<MemoryHit> = Vec.with_capacity(k)
+    let limit = if k < hits.len() { k } else { hits.len() }
+    for j in 0u64..limit {
+        out.push(hits[j])
+    }
+    out
+}
+
+/// Reinforces a record: adds `delta` to its importance (clamped to `[0, 1]`)
+/// and increments its access count. Returns the new importance.
+pub fn MemoryStore.reinforce(mut s: MemoryStore, id: u64, delta: f32) -> f32 fails { MemoryError } {
+    let index = if find_index(s, id) is .Some(i) {
+        i
+    } else {
+        fail MemoryError.NotFound { id }
+    }
+    let next_importance = clamp01(s.records[index].importance + delta)
+    s.records[index].importance = next_importance
+    s.records[index].access_count += 1u64
+    next_importance
+}
+
+priv fn remove_at(mut s: MemoryStore, index: u64) -> () fails { MemoryError } {
+    let _ = try {
+        s.records.remove(index)?
+    } catch {
+        std.NotFound {} => fail MemoryError.CorruptStore
+    }
+}
+
+/// Removes a record by id. Returns `true` when a record was removed.
+pub fn MemoryStore.forget(mut s: MemoryStore, id: u64) -> bool fails { MemoryError } {
+    if find_index(s, id) is .Some(index) {
+        remove_at(mut s, index)?
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes every record whose importance is below `min_importance`.
+/// Returns the number of records removed.
+pub fn MemoryStore.prune(mut s: MemoryStore, min_importance: f32) -> u64 fails { MemoryError } {
+    let removed = 0u64
+    let i = 0u64
+    while i < s.records.len() {
+        if s.records[i].importance < min_importance {
+            remove_at(mut s, i)?
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Computes aggregate statistics over the store.
+pub fn MemoryStore.stats(s: MemoryStore) -> MemoryStats {
+    let total_accesses = 0u64
+    let importance_sum = 0.0f32
+    for rec in s.records {
+        total_accesses += rec.access_count
+        importance_sum += rec.importance
+    }
+    let mean_importance = if s.records.len() == 0u64 {
+        0.0f32
+    } else {
+        importance_sum / s.records.len().to_f32()
+    }
+    MemoryStats { records: s.records.len(), dimension: s.dimension, total_accesses, mean_importance }
+}
+
+priv fn read_u32(bytes: [u8], at: u64) -> u32 fails { MemoryError } {
+    let end = try { at.checked_add(4u64)? } catch { std.Overflow {} => fail MemoryError.CorruptStore }
+    if end > bytes.len() {
+        fail MemoryError.CorruptStore
+    }
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64(bytes: [u8], at: u64) -> u64 fails { MemoryError } {
+    let lo = read_u32(bytes, at)?
+    let hi = read_u32(bytes, at + 4u64)?
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+priv fn require_bytes(bytes: [u8], at: u64, count: u64) -> () fails { MemoryError } {
+    let end = try { at.checked_add(count)? } catch { std.Overflow {} => fail MemoryError.CorruptStore }
+    if end > bytes.len() {
+        fail MemoryError.CorruptStore
+    }
+}
+
+priv fn read_str(bytes: [u8], at: u64, count: u64) -> str fails { MemoryError } {
+    require_bytes(bytes, at, count)?
+    let end = at + count
+    try { std.bytes.to_str(bytes[at..end])? } catch { std.Malformed {} => fail MemoryError.CorruptStore }
+}
+
+/// Serializes the store into a self-describing little-endian buffer.
+pub fn MemoryStore.to_bytes(s: MemoryStore) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(STORE_MAGIC)
+    out.push_u32_le(STORE_VERSION)
+    out.push_u64_le(s.dimension)
+    out.push_u64_le(s.next_id)
+    out.push_u64_le(s.records.len())
+    for rec in s.records {
+        let content_len = rec.content.len()
+        let tag_len = rec.tag.len()
+        out.push_u64_le(rec.id)
+        out.push_u32_le(rec.importance.to_bits())
+        out.push_u64_le(rec.access_count)
+        out.push_u64_le(rec.created_ns)
+        out.push_u64_le(content_len)
+        out.push_u64_le(tag_len)
+        for j in 0u64..rec.embedding.data.len() {
+            out.push_u32_le(rec.embedding.data[j].to_bits())
+        }
+        out.push_str(rec.content)
+        out.push_str(rec.tag)
+    }
+    out
+}
+
+/// Parses a buffer produced by `to_bytes`, validating structure and bounds.
+pub fn MemoryStore.from_bytes(bytes: [u8]) -> MemoryStore fails { MemoryError } {
+    if bytes.len() < 32u64 {
+        fail MemoryError.CorruptStore
+    }
+    if read_u32(bytes, 0u64)? != STORE_MAGIC || read_u32(bytes, 4u64)? != STORE_VERSION {
+        fail MemoryError.CorruptStore
+    }
+    let dimension = read_u64(bytes, 8u64)?
+    if dimension == 0u64 || dimension > 4_294_967_295u64 {
+        fail MemoryError.CorruptStore
+    }
+    let next_id = read_u64(bytes, 16u64)?
+    let count = read_u64(bytes, 24u64)?
+    let records: Vec<MemoryRecord> = Vec.with_capacity(count)
+    let pos = 32u64
+    let i = 0u64
+    while i < count {
+        require_bytes(bytes, pos, 44u64)?
+        let id = read_u64(bytes, pos)?
+        let importance = std.f32.from_bits(read_u32(bytes, pos + 8u64)?)
+        let access_count = read_u64(bytes, pos + 12u64)?
+        let created_ns = read_u64(bytes, pos + 20u64)?
+        let content_len = read_u64(bytes, pos + 28u64)?
+        let tag_len = read_u64(bytes, pos + 36u64)?
+        pos += 44u64
+        let dim_bytes = try { dimension.checked_mul(4u64)? } catch { std.Overflow {} => fail MemoryError.CorruptStore }
+        require_bytes(bytes, pos, dim_bytes)?
+        let data: Vec<f32> = Vec.with_capacity(dimension)
+        let j = 0u64
+        while j < dimension {
+            data.push(std.f32.from_bits(read_u32(bytes, pos + j * 4u64)?))
+            j += 1u64
+        }
+        pos += dim_bytes
+        let content = read_str(bytes, pos, content_len)?
+        pos += content_len
+        let tag = read_str(bytes, pos, tag_len)?
+        pos += tag_len
+        let embedding = neuroruntime.tensor.Tensor { shape: [dimension], data }
+        records.push(MemoryRecord { id, content, tag, importance, access_count, created_ns, embedding })
+        i += 1u64
+    }
+    if pos != bytes.len() {
+        fail MemoryError.CorruptStore
+    }
+    MemoryStore { dimension, records, next_id }
+}
+
+/// Atomically writes the store to `path`.
+pub fn MemoryStore.save(s: MemoryStore, path: str) needs { std.sys.Fs } fails { MemoryError, std.sys.IoError } {
+    let bytes = s.to_bytes()
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Reads a store previously written by save from path.
+pub fn MemoryStore.load_from(path: str) -> MemoryStore needs { std.sys.Fs } fails { MemoryError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let store = MemoryStore.from_bytes(bytes)?
+    store
+}
+
+
+
+
+
+

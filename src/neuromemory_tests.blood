@@ -1,0 +1,136 @@
+namespace neuroruntime.memory_tests
+
+fn empty_store() -> neuroruntime.memory.MemoryStore {
+    neuroruntime.memory.MemoryStore.new(3u64) ?? neuroruntime.memory.MemoryStore { dimension: 3u64, records: Vec.new(), next_id: 0u64 }
+}
+
+fn vec3(a: f32, b: f32, c: f32) -> neuroruntime.tensor.Tensor {
+    neuroruntime.tensor.vector([a, b, c])
+}
+
+test "insert, retrieve ranking and deterministic ties" {
+    provide { blas.Ref } {
+        let store = empty_store()
+        let id0 = store.insert("alpha", "x", vec3(1.0f32, 0.0f32, 0.0f32), 0.9f32) ?? 99u64
+        let id1 = store.insert("beta", "y", vec3(0.0f32, 1.0f32, 0.0f32), 0.2f32) ?? 99u64
+        let id2 = store.insert("gamma", "x", vec3(0.9f32, 0.1f32, 0.0f32), 0.5f32) ?? 99u64
+        assert id0 == 0u64 && id1 == 1u64 && id2 == 2u64
+        assert store.record_count() == 3u64 && store.has(1u64)
+        let hits = store.retrieve(vec3(1.0f32, 0.0f32, 0.0f32), 2u64)?
+        assert hits.len() == 2u64
+        assert hits[0].id == id0 && hits[1].id == id2
+        assert (hits[0].score - 1.0f32).abs() < 0.0001f32
+        assert hits[1].score > 0.9f32 && hits[1].score < hits[0].score
+        assert hits[0].index == 0u64 && hits[1].index == 2u64
+        assert store.retrieve(vec3(1.0f32, 0.0f32, 0.0f32), 0u64)?.len() == 0u64
+        assert store.retrieve(vec3(1.0f32, 0.0f32, 0.0f32), 99u64)?.len() == 3u64
+        let tie_store = empty_store()
+        let tie0 = tie_store.insert("a", "", vec3(0.0f32, 1.0f32, 0.0f32), 0.5f32) ?? 99u64
+        let tie1 = tie_store.insert("b", "", vec3(0.0f32, 0.0f32, 0.0f32), 0.5f32) ?? 99u64
+        let ties = tie_store.retrieve(vec3(0.0f32, 0.0f32, 1.0f32), 2u64)?
+        assert ties.len() == 2u64 && ties[0].id == tie0 && ties[1].id == tie1
+        assert ties[0].score == 0.0f32 && ties[1].score == 0.0f32
+        let zero_q = store.retrieve(vec3(0.0f32, 0.0f32, 0.0f32), 3u64)?
+        assert zero_q[0].score == 0.0f32
+    }
+}
+
+test "dimension validation and empty store retrieval" {
+    provide { blas.Ref } {
+        assert try { neuroruntime.memory.MemoryStore.new(0u64)?; false } catch { neuroruntime.memory.MemoryError.EmptyEmbedding {} => true, err => fail err }
+        let store = neuroruntime.memory.MemoryStore.new(2u64) ?? empty_store()
+        assert store.retrieve(neuroruntime.tensor.vector([1.0f32, 0.0f32]), 4u64)?.len() == 0u64
+        assert try { store.insert("bad", "", vec3(1.0f32, 2.0f32, 3.0f32), 0.5f32)?; false } catch { neuroruntime.memory.MemoryError.DimensionMismatch { expected: 2u64, actual: 3u64 } => true, err => fail err }
+        assert try { store.insert("bad", "", neuroruntime.tensor.matrix(1u64, 2u64, [1.0f32, 2.0f32]) ?? vec3(0.0f32, 0.0f32, 0.0f32), 0.5f32)?; false } catch { neuroruntime.memory.MemoryError.DimensionMismatch { .. } => true, err => fail err }
+        assert try { store.retrieve(vec3(1.0f32, 2.0f32, 3.0f32), 1u64)?; false } catch { neuroruntime.memory.MemoryError.DimensionMismatch { .. } => true, err => fail err }
+    }
+}
+
+test "reinforce clamps importance and counts accesses" {
+    let store = empty_store()
+    let id = store.insert("alpha", "x", vec3(1.0f32, 0.0f32, 0.0f32), 0.7f32) ?? 99u64
+    let up = store.reinforce(id, 0.1f32)?
+    assert (up - 0.8f32).abs() < 0.0001f32
+    let capped = store.reinforce(id, 2.0f32)?
+    assert capped == 1.0f32
+    let floored = store.reinforce(id, -5.0f32)?
+    assert floored == 0.0f32
+    let stats = store.stats()
+    assert stats.records == 1u64 && stats.dimension == 3u64
+    assert stats.total_accesses == 3u64
+    assert (stats.mean_importance - 0.0f32).abs() < 0.0001f32
+    assert try { store.reinforce(42u64, 0.1f32)?; false } catch { neuroruntime.memory.MemoryError.NotFound { id: 42u64 } => true, err => fail err }
+    let clamped_insert = store.insert("big", "z", vec3(0.0f32, 1.0f32, 0.0f32), 9.0f32) ?? 99u64
+    let after = store.insert("neg", "z", vec3(0.0f32, 0.0f32, 1.0f32), -3.0f32) ?? 99u64
+    assert clamped_insert == 1u64 && after == 2u64
+    let s2 = store.stats()
+    assert (s2.mean_importance - 0.333333f32).abs() < 0.001f32
+}
+
+test "forget and prune remove records" {
+    provide { blas.Ref } {
+        let store = empty_store()
+        let a = store.insert("a", "", vec3(1.0f32, 0.0f32, 0.0f32), 0.9f32) ?? 99u64
+        let b = store.insert("b", "", vec3(0.0f32, 1.0f32, 0.0f32), 0.2f32) ?? 99u64
+        let c = store.insert("c", "", vec3(0.0f32, 0.0f32, 1.0f32), 0.5f32) ?? 99u64
+        let d = store.insert("d", "", vec3(1.0f32, 1.0f32, 1.0f32), 0.1f32) ?? 99u64
+        assert store.forget(999u64)? == false
+        assert store.forget(b)? == true
+        assert store.has(b) == false && store.record_count() == 3u64
+        let removed = store.prune(0.5f32)?
+        assert removed == 1u64
+        assert store.has(d) == false && store.has(a) && store.has(c)
+        assert store.record_count() == 2u64
+        let hits = store.retrieve(vec3(1.0f32, 0.0f32, 0.0f32), 5u64)?
+        assert hits.len() == 2u64 && hits[0].id == a && hits[1].id == c
+        assert store.prune(0.0f32)? == 0u64
+    }
+}
+
+test "binary round trip and corruption handling" {
+    let store = empty_store()
+    let a = store.insert("alpha with spaces", "ctx/one", vec3(1.0f32, 2.0f32, 3.0f32), 0.75f32) ?? 99u64
+    let b = store.insert("beta", "ctx/two", vec3(-1.0f32, 0.5f32, 4.0f32), 0.25f32) ?? 99u64
+    let _ = store.reinforce(a, 0.1f32)?
+    let _ = store.forget(b)?
+    let bytes = store.to_bytes()
+    let back = neuroruntime.memory.MemoryStore.from_bytes(bytes)?
+    assert back.dimension == 3u64 && back.next_id == 2u64 && back.record_count() == 1u64
+    assert back.records[0].id == a && back.records[0].content == "alpha with spaces"
+    assert back.records[0].tag == "ctx/one" && back.records[0].access_count == 1u64
+    assert (back.records[0].importance - 0.85f32).abs() < 0.0001f32
+    assert back.records[0].embedding.data[0] == 1.0f32 && back.records[0].embedding.data[2] == 3.0f32
+    let next = back.insert("new", "ctx/three", vec3(0.0f32, 0.0f32, 1.0f32), 0.5f32) ?? 99u64
+    assert next == 2u64
+    let empty: Vec<u8> = Vec.new()
+    assert try { neuroruntime.memory.MemoryStore.from_bytes(empty)?; false } catch { neuroruntime.memory.MemoryError.CorruptStore {} => true, err => fail err }
+    let short: Vec<u8> = Vec.new()
+    for i in 0u64..40u64 {
+        if i < bytes.len() { short.push(bytes[i]) }
+    }
+    assert try { neuroruntime.memory.MemoryStore.from_bytes(short)?; false } catch { neuroruntime.memory.MemoryError.CorruptStore {} => true, err => fail err }
+    let garbled: Vec<u8> = bytes.clone()
+    garbled[0] = 0u8
+    assert try { neuroruntime.memory.MemoryStore.from_bytes(garbled)?; false } catch { neuroruntime.memory.MemoryError.CorruptStore {} => true, err => fail err }
+    let extra: Vec<u8> = bytes.clone()
+    extra.push(7u8)
+    assert try { neuroruntime.memory.MemoryStore.from_bytes(extra)?; false } catch { neuroruntime.memory.MemoryError.CorruptStore {} => true, err => fail err }
+}
+
+test "save and load through MemFs" {
+    provide { std.sys.MemFs } {
+        let store = empty_store()
+        let a = store.insert("alpha", "x", vec3(1.0f32, 0.0f32, 0.0f32), 0.8f32) ?? 99u64
+        let b = store.insert("beta", "y", vec3(0.0f32, 1.0f32, 0.0f32), 0.3f32) ?? 99u64
+        assert a == 0u64 && b == 1u64
+        store.save("/store.bin")?
+        let loaded: neuroruntime.memory.MemoryStore = neuroruntime.memory.MemoryStore.load_from("/store.bin")?
+        assert loaded.record_count() == 2u64
+        assert loaded.records[1].content == "beta"
+        assert loaded.records[0].embedding.data[1] == 0.0f32
+        assert loaded.next_id == 2u64
+    }
+}
+
+
+

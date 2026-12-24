@@ -1,5 +1,150 @@
-namespace neuroruntime.main
+/// NeuroRuntime command line interface and end-to-end demo.
+namespace neuroruntime
 
+fn usage() -> str {
+    "NeuroRuntime 0.1.0 (ABI 1)\n\n  neuroruntime [command] [args]\n\nCommands:\n  demo             run a compact end-to-end demo (default)\n  bench [name]     run built-in benchmark workloads (gemm, axpy, bfs, spmv, pagerank, memory, scheduler, trace)\n  bridge <json>    run one NeuroBridge JSON request and print the response\n  info             show version, module list and CUDA driver probe\n  cuda             probe CUDA driver availability\n  version          print version\n  help             show this text\n"
+}
+
+fn demo() -> str needs { blas.Blas, std.tasks.Tasks } {
+    let out = "NeuroRuntime demo\n"
+    let a = neuroruntime.tensor.from_slice([2u64, 2u64], [1.0f32, 2.5f32, 3.0f32, 4.0f32]) ?? neuroruntime.tensor.scalar(0.0f32)
+    let b = neuroruntime.tensor.from_slice([2u64, 2u64], [5.0f32, 6.0f32, 7.0f32, 8.0f32]) ?? neuroruntime.tensor.scalar(0.0f32)
+    let c = neuroruntime.tensor.matmul(a, b) ?? neuroruntime.tensor.scalar(0.0f32)
+    let first = c.data[0]
+    out.push("tensor: matmul 2x2 first=${first}\n")
+
+    let store = neuroruntime.memory.MemoryStore.new(3u64) ?? neuroruntime.memory.MemoryStore { dimension: 3u64, records: Vec.with_capacity(0u64), next_id: 0u64 }
+    let _ = store.insert("alpha", "x", neuroruntime.tensor.vector([1.0f32, 0.0f32, 0.0f32]), 0.9f32) ?? 99u64
+    let _ = store.insert("beta", "y", neuroruntime.tensor.vector([0.0f32, 1.0f32, 0.0f32]), 0.4f32) ?? 99u64
+    let _ = store.insert("gamma", "x", neuroruntime.tensor.vector([0.8f32, 0.2f32, 0.0f32]), 0.7f32) ?? 99u64
+    let hits: Vec<neuroruntime.memory.MemoryHit> = store.retrieve(neuroruntime.tensor.vector([1.0f32, 0.0f32, 0.0f32]), 2u64) ?? Vec.with_capacity(0u64)
+    if hits.len() > 0u64 {
+        out.push("memory: records=${store.record_count()} top_id=${hits[0u64].id} score=${hits[0u64].score}\n")
+    } else {
+        out.push("memory: retrieve failed\n")
+    }
+
+    let specs = [
+        neuroruntime.graph.EdgeSpec { from: 0u64, to: 1u64, weight: 1.0f32 },
+        neuroruntime.graph.EdgeSpec { from: 0u64, to: 2u64, weight: 4.0f32 },
+        neuroruntime.graph.EdgeSpec { from: 1u64, to: 2u64, weight: 2.0f32 },
+        neuroruntime.graph.EdgeSpec { from: 1u64, to: 3u64, weight: 5.0f32 },
+        neuroruntime.graph.EdgeSpec { from: 2u64, to: 3u64, weight: 1.0f32 },
+    ]
+    let g = neuroruntime.graph.Graph.from_edges(4u64, specs) ?? neuroruntime.graph.Graph { nodes: 4u64, adjacency: std.Vec.filled(4u64, Vec.new()) }
+    let dist = neuroruntime.graph.bfs_distances(g, 0u64) ?? std.Vec.filled(4u64, std.u64.MAX)
+    if dist.len() >= 4u64 {
+        out.push("graph: edges=${neuroruntime.graph.edge_count(g)} bfs_to_3=${dist[3u64]}\n")
+    }
+
+    let sch = neuroruntime.scheduler.Scheduler.new()
+    let _ = sch.add_task("load", 1i32, 5u64, []) ?? 99u32
+    let _ = sch.add_task("preprocess", 5i32, 10u64, [0u32]) ?? 99u32
+    let _ = sch.add_task("index", 9i32, 4u64, [0u32]) ?? 99u32
+    let _ = sch.add_task("train", 2i32, 20u64, [1u32, 2u32]) ?? 99u32
+    let empty_waves: Vec<Vec<u32>> = Vec.with_capacity(0u64)
+    let empty_order: Vec<u32> = Vec.with_capacity(0u64)
+    let plan = sch.plan() ?? neuroruntime.scheduler.Plan { waves: empty_waves, order: empty_order }
+    let st = sch.stats() ?? neuroruntime.scheduler.PlanStats { tasks: 0u64, waves: 0u64, max_width: 0u64, total_cost: 0u64 }
+    let wave_count = plan.waves.len()
+    let res = sch.execute(plan)
+    out.push("scheduler: tasks=${sch.task_count()} waves=${wave_count} max_width=${st.max_width} executed=${res.len()}\n")
+
+    let tr = neuroruntime.trace.Trace.new(1u64, 4u64)
+    let _ = tr.record_span(neuroruntime.trace.NO_PARENT, "root", 0u64, 100u64, true) ?? 99u64
+    let _ = tr.record_span(0u64, "load", 10u64, 60u64, true) ?? 99u64
+    let _ = tr.record_span(0u64, "infer", 80u64, 30u64, false) ?? 99u64
+    let _ = tr.record_span(2u64, "decode", 90u64, 25u64, true) ?? 99u64
+    let cp = tr.critical_path()
+    if cp.len() > 0u64 {
+        out.push("trace: spans=${tr.span_count()} failed=${tr.failed_count()} critical_len=${cp.len()} first=${cp[0u64]}\n")
+    }
+    out
+}
+
+fn bench_text(filter: str, has_filter: bool) -> str needs { blas.Blas, std.tasks.Tasks } {
+    let results = neuroruntime.bench.run_all()
+    let out = "NeuroRuntime benchmarks (ns, lower is better)\n"
+    for r in results {
+        if !has_filter || r.name == filter {
+            let per = if r.iterations > 0u64 { r.ns / r.iterations } else { 0u64 }
+            out.push("${r.name}: reps=${r.iterations} total_ns=${r.ns} ns_per_rep=${per} checksum=${r.checksum}\n")
+        }
+    }
+    out
+}
+
+fn info_text() -> str needs { neuroruntime.bridge.CudaDriver } {
+    let ci = neuroruntime.bridge.cuda_probe()
+    let out = "NeuroRuntime 0.1.0 (ABI ${neuroruntime.bridge.ABI_VERSION})\n"
+    out.push("modules: tensor graph memory scheduler trace bridge\n")
+    out.push("cuda: devices=${ci.devices} driver=${ci.driver_version} gpu=${ci.name}\n")
+    out
+}
+
+fn cli(args: [str]) -> u8 needs { std.sys.Host, neuroruntime.bridge.CudaDriver, blas.Blas, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.write_out(demo())?
+        return 0u8
+    }
+    let cmd = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        std.sys.Stdio.write_out(usage())?
+        return 0u8
+    }
+    if cmd == "version" || cmd == "--version" {
+        std.sys.Stdio.write_out("NeuroRuntime 0.1.0 (ABI 1)\n")?
+        return 0u8
+    }
+    if cmd == "demo" {
+        std.sys.Stdio.write_out(demo())?
+        return 0u8
+    }
+    if cmd == "bench" {
+        let has_filter = args.len() > 1u64
+        let filter = if has_filter { args[1u64] } else { "" }
+        std.sys.Stdio.write_out(bench_text(filter, has_filter))?
+        return 0u8
+    }
+    if cmd == "bridge" {
+        if args.len() <= 1u64 {
+            std.sys.Stdio.write_out("usage: neuroruntime bridge <json>\n")?
+            return 2u8
+        }
+        let response = neuroruntime.bridge.handle_json(args[1u64])
+        std.sys.Stdio.write_out(response)?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "info" {
+        std.sys.Stdio.write_out(info_text())?
+        return 0u8
+    }
+    if cmd == "cuda" {
+        let ci = neuroruntime.bridge.cuda_probe()
+        if ci.devices > 0i32 {
+            std.sys.Stdio.write_out("cuda: devices=${ci.devices} driver=${ci.driver_version} gpu=${ci.name}\n")?
+        } else {
+            std.sys.Stdio.write_out("cuda: unavailable (devices=${ci.devices} driver=${ci.driver_version})\n")?
+        }
+        return 0u8
+    }
+    std.sys.Stdio.write_out("unknown command: ")?
+    std.sys.Stdio.write_out(cmd)?
+    std.sys.Stdio.write_out("\n\n")?
+    std.sys.Stdio.write_out(usage())?
+    2u8
+}
+
+/// Program entry point: wires host services, the BLAS reference provider,
+/// the worker pool and the CUDA driver probe.
 pub fn main() -> u8 {
-    0u8
+    provide { std.sys.Host, neuroruntime.bridge.CudaDriver, blas.Ref, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            cli(args)?
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
 }

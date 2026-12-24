@@ -1,0 +1,264 @@
+/// Built-in benchmark workloads for NeuroRuntime. Each `run_*` function
+/// times a deterministic workload using `std.perf.now_ns()` and returns a
+/// checksum so optimizers cannot discard the work.
+namespace neuroruntime.bench
+
+/// Result of one benchmark workload.
+pub struct BenchResult {
+    pub name: str
+    pub iterations: u64
+    pub ns: u64
+    pub checksum: u64
+}
+
+fn make_result(name: str, iterations: u64, ns: u64, checksum: u64) -> BenchResult {
+    BenchResult { name: name.clone(), iterations, ns, checksum }
+}
+
+fn empty_graph(n: u64) -> neuroruntime.graph.Graph {
+    neuroruntime.graph.Graph { nodes: n, adjacency: std.Vec.filled(n, Vec.new()) }
+}
+
+fn empty_store(dim: u64) -> neuroruntime.memory.MemoryStore {
+    neuroruntime.memory.MemoryStore { dimension: dim, records: Vec.with_capacity(0u64), next_id: 0u64 }
+}
+
+fn graph_edges(n: u64, fanout: u64) -> Vec<neuroruntime.graph.EdgeSpec> {
+    let specs: Vec<neuroruntime.graph.EdgeSpec> = Vec.with_capacity(n * fanout)
+    let total = n * fanout
+    let e = 0u64
+    while e < total {
+        let from = e / fanout
+        let j = e % fanout
+        let to = (from + 1u64 + j * 131u64) % n
+        let weight = (j % 7u64).to_f32() * 0.125f32 + 0.125f32
+        specs.push(neuroruntime.graph.EdgeSpec { from, to, weight })
+        e += 1u64
+    }
+    specs
+}
+
+fn build_graph(n: u64) -> neuroruntime.graph.Graph {
+    let specs = graph_edges(n, 8u64)
+    neuroruntime.graph.Graph.from_edges(n, specs) ?? empty_graph(n)
+}
+
+fn fill_pattern(mut v: Vec<f32>, seed: u64) {
+    let i = 0u64
+    while i < v.len() {
+        v[i] = ((i + seed) % 17u64).to_f32() * 0.0625f32 - 0.5f32
+        i += 1u64
+    }
+}
+
+/// 64x64 row-major single-precision GEMM, 8 repetitions.
+pub fn run_gemm() -> BenchResult needs { blas.Blas } {
+    let n = 64u64
+    let count = n * n
+    let a: Vec<f32> = std.Vec.filled(count, 0.0f32)
+    let b: Vec<f32> = std.Vec.filled(count, 0.0f32)
+    let c: Vec<f32> = std.Vec.filled(count, 0.0f32)
+    fill_pattern(mut a, 3u64)
+    fill_pattern(mut b, 11u64)
+    let reps = 8u64
+    let t0 = std.perf.now_ns()
+    let r = 0u64
+    while r < reps {
+        blas.Blas.sgemm(.NoTrans, .NoTrans, n, n, n, 1.0f32, a, n, b, n, 0.0f32, mut c, n) ?? ()
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    let checksum = c[0].to_bits().to_u64() ^ c[count - 1u64].to_bits().to_u64()
+    make_result("gemm", reps, ns, checksum)
+}
+
+/// SAXPY over 262,144 floats, 20 repetitions.
+pub fn run_axpy() -> BenchResult needs { blas.Blas } {
+    let n = 262_144u64
+    let x: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    let y: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    fill_pattern(mut x, 5u64)
+    fill_pattern(mut y, 9u64)
+    let reps = 20u64
+    let t0 = std.perf.now_ns()
+    let r = 0u64
+    while r < reps {
+        blas.Blas.saxpy(n, 0.5f32, x, 1u64, mut y, 1u64) ?? ()
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    let checksum = y[0].to_bits().to_u64() ^ y[n - 1u64].to_bits().to_u64()
+    make_result("axpy", reps, ns, checksum)
+}
+
+/// BFS over a 4,096-node, 32,768-edge directed graph, 8 repetitions.
+pub fn run_bfs() -> BenchResult {
+    let n = 4096u64
+    let g = build_graph(n)
+    let reps = 8u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        let d = neuroruntime.graph.bfs_distances(g, (r * 37u64) % n) ?? std.Vec.filled(n, 0u64)
+        acc = acc.wrapping_add(d[n - 1u64].wrapping_add(r))
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("bfs", reps, ns, acc)
+}
+
+/// Sparse matrix-vector multiply over 4,096 nodes / 32,768 edges, 10 reps.
+pub fn run_spmv() -> BenchResult {
+    let n = 4096u64
+    let g = build_graph(n)
+    let x: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    let y: Vec<f32> = std.Vec.filled(n, 0.0f32)
+    fill_pattern(mut x, 21u64)
+    let reps = 10u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        neuroruntime.graph.spmv_into(g, x, mut y) ?? ()
+        let h = y[0u64].to_bits().to_u64() ^ y[n - 1u64].to_bits().to_u64()
+        acc = acc.wrapping_add(h.wrapping_add(r))
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("spmv", reps, ns, acc)
+}
+
+/// PageRank on 2,048 nodes / 16,384 edges, 20 power iterations, 2 reps.
+pub fn run_pagerank() -> BenchResult {
+    let n = 2048u64
+    let g = build_graph(n)
+    let reps = 2u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        let rank = neuroruntime.graph.pagerank(g, 0.85f32, 20u64) ?? std.Vec.filled(n, 0.0f32)
+        acc = acc.wrapping_add(rank[0u64].to_bits().to_u64().wrapping_add(r))
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("pagerank", reps, ns, acc)
+}
+
+/// Insert 1,024 records (dimension 64) and retrieve top-8 cosine matches, 4 reps.
+pub fn run_memory() -> BenchResult needs { blas.Blas } {
+    let dim = 64u64
+    let count = 1024u64
+    let store = neuroruntime.memory.MemoryStore.new(dim) ?? empty_store(dim)
+    let idx = 0u64
+    while idx < count {
+        let emb: Vec<f32> = std.Vec.filled(dim, 0.0f32)
+        let j = 0u64
+        while j < dim {
+            emb[j] = ((idx * 3u64 + j) % 19u64).to_f32() * 0.0625f32 - 0.5f32
+            j += 1u64
+        }
+        let t = neuroruntime.tensor.from_slice([dim], emb) ?? neuroruntime.tensor.scalar(0.0f32)
+        let _ = store.insert("record", "bench", t, 0.5f32) ?? 99u64
+        idx += 1u64
+    }
+    let qemb: Vec<f32> = std.Vec.filled(dim, 0.0f32)
+    fill_pattern(mut qemb, 7u64)
+    let query = neuroruntime.tensor.from_slice([dim], qemb) ?? neuroruntime.tensor.scalar(0.0f32)
+    let reps = 4u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        let hits: Vec<neuroruntime.memory.MemoryHit> = store.retrieve(query, 8u64) ?? Vec.with_capacity(0u64)
+        if hits.len() > 0u64 {
+            acc = acc.wrapping_add(hits[0u64].id.wrapping_add(hits.len()).wrapping_add(r))
+        }
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("memory", reps, ns, acc)
+}
+
+/// Plan and execute 512 tasks with ~1,000 dependency edges, 4 repetitions.
+pub fn run_scheduler() -> BenchResult needs { std.tasks.Tasks } {
+    let count = 512u64
+    let s = neuroruntime.scheduler.Scheduler.new()
+    let i = 0u64
+    while i < count {
+        let deps: Vec<u32> = Vec.with_capacity(3u64)
+        let group = i / 32u64
+        let within = i % 32u64
+        if group > 0u64 {
+            deps.push((i - 32u64).to_u32())
+            if within < 16u64 {
+                deps.push((i - 32u64 + ((within + 1u64) % 32u64)).to_u32())
+            }
+        }
+        if within >= 8u64 {
+            deps.push((i - 8u64).to_u32())
+        }
+        let _ = s.add_task("task", (i % 7u64).to_i32(), 8u64, deps) ?? 99u32
+        i += 1u64
+    }
+    let reps = 4u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        let empty_waves: Vec<Vec<u32>> = Vec.with_capacity(0u64)
+        let empty_order: Vec<u32> = Vec.with_capacity(0u64)
+        let plan = s.plan() ?? neuroruntime.scheduler.Plan { waves: empty_waves, order: empty_order }
+        let results = s.execute(plan)
+        if results.len() > 0u64 {
+            let v = results[0u64] ^ results[results.len() - 1u64]
+            acc = acc.wrapping_add(v).wrapping_add(r)
+        }
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("scheduler", reps, ns, acc)
+}
+
+/// Record 4,096 spans and compute critical path + replay, 4 repetitions.
+pub fn run_trace() -> BenchResult {
+    let count = 4096u64
+    let t = neuroruntime.trace.Trace.new(1u64, count)
+    let i = 0u64
+    while i < count {
+        let parent = if i == 0u64 { neuroruntime.trace.NO_PARENT } else { (i - 1u64) / 2u64 }
+        let start = i * 10u64
+        let duration = (i % 37u64) + 1u64
+        let ok = (i % 11u64) != 0u64
+        let _ = t.record_span(parent, "span", start, duration, ok) ?? 99u64
+        i += 1u64
+    }
+    let reps = 4u64
+    let t0 = std.perf.now_ns()
+    let acc = 0u64
+    let r = 0u64
+    while r < reps {
+        let cp = t.critical_path()
+        let ev = t.replay()
+        let head = if cp.len() > 0u64 { cp[0u64] } else { 0u64 }
+        acc = acc.wrapping_add(cp.len()).wrapping_add(ev.len()).wrapping_add(head).wrapping_add(r)
+        r += 1u64
+    }
+    let ns = std.perf.now_ns() - t0
+    make_result("trace", reps, ns, acc)
+}
+
+/// Runs all benchmark workloads in a stable order.
+pub fn run_all() -> Vec<BenchResult> needs { blas.Blas, std.tasks.Tasks } {
+    let out: Vec<BenchResult> = Vec.with_capacity(8u64)
+    out.push(run_gemm())
+    out.push(run_axpy())
+    out.push(run_bfs())
+    out.push(run_spmv())
+    out.push(run_pagerank())
+    out.push(run_memory())
+    out.push(run_scheduler())
+    out.push(run_trace())
+    out
+}

@@ -1,0 +1,112 @@
+namespace neuroruntime.bridge_tests
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001f32
+}
+
+fn decode_response(text: str) -> neuroruntime.bridge.BridgeResponse {
+    let empty_shape: Vec<u64> = Vec.with_capacity(0u64)
+    let empty_data: Vec<f32> = Vec.with_capacity(0u64)
+    let fallback = neuroruntime.bridge.BridgeResponse { ok: false, result_shape: empty_shape, result: empty_data, error: "" }
+    std.json.decode<neuroruntime.bridge.BridgeResponse>(text) ?? fallback
+}
+
+fn request(op: str, a_shape: Vec<u64>, b_shape: Vec<u64>, a: Vec<f32>, b: Vec<f32>, alpha: f32) -> neuroruntime.bridge.BridgeRequest {
+    neuroruntime.bridge.BridgeRequest { op: op.clone(), a_shape: a_shape.clone(), b_shape: b_shape.clone(), a: a.clone(), b: b.clone(), alpha }
+}
+
+test "C ABI exports version, axpy, sgemm and matvec" {
+    assert neuroruntime.bridge.nr_version() == neuroruntime.bridge.ABI_VERSION
+    let x: Vec<f32> = Vec.with_capacity(3u64)
+    x.push(1.0f32)
+    x.push(2.0f32)
+    x.push(3.0f32)
+    let y: Vec<f32> = std.Vec.filled(3u64, 10.0f32)
+    assert neuroruntime.bridge.nr_axpy(3u64, 2.0f32, x, mut y) == 0i32
+    assert near(y[0], 12.0f32) && near(y[1], 14.0f32) && near(y[2], 16.0f32)
+    let short_y: Vec<f32> = std.Vec.filled(2u64, 7.0f32)
+    assert neuroruntime.bridge.nr_axpy(3u64, 2.0f32, x, mut short_y) == -1i32
+    assert near(short_y[0], 7.0f32) && near(short_y[1], 7.0f32)
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let b: Vec<f32> = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let c: Vec<f32> = std.Vec.filled(4u64, 0.0f32)
+    assert neuroruntime.bridge.nr_sgemm(2u64, 2u64, 2u64, a, b, mut c) == 0i32
+    assert near(c[0], 19.0f32) && near(c[1], 22.0f32) && near(c[2], 43.0f32) && near(c[3], 50.0f32)
+    let small_c: Vec<f32> = std.Vec.filled(3u64, 0.0f32)
+    assert neuroruntime.bridge.nr_sgemm(2u64, 2u64, 2u64, a, b, mut small_c) == -1i32
+    let mv: Vec<f32> = std.Vec.filled(2u64, 0.0f32)
+    assert neuroruntime.bridge.nr_matvec(2u64, 2u64, a, b, mut mv) == 0i32
+    assert near(mv[0], 17.0f32) && near(mv[1], 39.0f32)
+    let tiny_y: Vec<f32> = std.Vec.filled(1u64, 0.0f32)
+    assert neuroruntime.bridge.nr_matvec(2u64, 2u64, a, b, mut tiny_y) == -1i32
+}
+
+test "JSON bridge matmul and matvec" {
+    provide { blas.Ref } {
+        let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let b: Vec<f32> = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+        let req = request("matmul", [2u64, 2u64], [2u64, 2u64], a.clone(), b.clone(), 0.0f32)
+        let resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(req)))
+        assert resp.ok && resp.result_shape.len() == 2u64 && resp.result_shape[0] == 2u64 && resp.result_shape[1] == 2u64
+        assert resp.result.len() == 4u64
+        assert near(resp.result[0], 19.0f32) && near(resp.result[1], 22.0f32) && near(resp.result[2], 43.0f32) && near(resp.result[3], 50.0f32)
+        let x: Vec<f32> = [5.0f32, 6.0f32]
+        let req2 = request("matvec", [2u64, 2u64], [2u64], a.clone(), x, 0.0f32)
+        let resp2 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(req2)))
+        assert resp2.ok && resp2.result_shape.len() == 1u64 && resp2.result_shape[0] == 2u64
+        assert resp2.result.len() == 2u64 && near(resp2.result[0], 17.0f32) && near(resp2.result[1], 39.0f32)
+    }
+}
+
+test "JSON bridge dot, axpy and scale" {
+    provide { blas.Ref } {
+        let u: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+        let v: Vec<f32> = [4.0f32, 5.0f32, 6.0f32]
+        let dot_req = request("dot", [3u64], [3u64], u.clone(), v.clone(), 0.0f32)
+        let dot_resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(dot_req)))
+        assert dot_resp.ok && dot_resp.result.len() == 1u64 && near(dot_resp.result[0], 32.0f32)
+        assert dot_resp.result_shape.len() == 1u64 && dot_resp.result_shape[0] == 1u64
+        let axpy_req = request("axpy", [2u64], [2u64], [1.0f32, 2.0f32], [3.0f32, 4.0f32], 2.0f32)
+        let axpy_resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(axpy_req)))
+        assert axpy_resp.ok && axpy_resp.result.len() == 2u64 && near(axpy_resp.result[0], 7.0f32) && near(axpy_resp.result[1], 10.0f32)
+        let scale_req = request("scale", [2u64], [], [1.0f32, 2.0f32], [], -2.0f32)
+        let scale_resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(scale_req)))
+        assert scale_resp.ok && scale_resp.result.len() == 2u64 && near(scale_resp.result[0], -2.0f32) && near(scale_resp.result[1], -4.0f32)
+        let raw = "{\"op\":\"scale\",\"a_shape\":[2],\"b_shape\":[],\"a\":[1.5,2.0],\"b\":[],\"alpha\":3.0}"
+        let raw_resp = decode_response(neuroruntime.bridge.handle_json(raw))
+        assert raw_resp.ok && raw_resp.result.len() == 2u64 && near(raw_resp.result[0], 4.5f32) && near(raw_resp.result[1], 6.0f32)
+    }
+}
+
+test "JSON bridge reports unknown ops and invalid inputs" {
+    provide { blas.Ref } {
+        let bad_op = request("frobnicate", [], [], [], [], 0.0f32)
+        let r1 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(bad_op)))
+        assert !r1.ok && r1.error.len() > 0u64 && r1.result.len() == 0u64
+        let mismatch = request("axpy", [2u64], [3u64], [1.0f32, 2.0f32], [3.0f32, 4.0f32, 5.0f32], 1.0f32)
+        let r2 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(mismatch)))
+        assert !r2.ok && r2.error.len() > 0u64 && r2.result.len() == 0u64
+        let empty_shape = request("scale", [], [], [], [], 1.0f32)
+        let r3 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(empty_shape)))
+        assert !r3.ok && r3.error.len() > 0u64
+        let r4 = decode_response(neuroruntime.bridge.handle_json("not valid json"))
+        assert !r4.ok && r4.error.len() > 0u64
+        let bad_dot = request("dot", [2u64], [3u64], [1.0f32, 2.0f32], [1.0f32, 2.0f32, 3.0f32], 0.0f32)
+        let r5 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(bad_dot)))
+        assert !r5.ok && r5.error.len() > 0u64
+    }
+}
+
+test "CUDA driver probe reports availability" {
+    provide { neuroruntime.bridge.CudaDriver } {
+        let info = neuroruntime.bridge.cuda_probe()
+        assert info.devices >= 0i32 && info.driver_version >= 0i32
+        if info.devices > 0i32 {
+            assert info.driver_version > 0i32
+            assert info.name.len() > 0u64
+        } else {
+            assert info.name.len() == 0u64
+        }
+    }
+}
+

@@ -1,0 +1,217 @@
+/// Integration surface for NeuroRuntime: JSON request/response operations for
+/// Python and C++ drivers, C ABI exports for native hosts, and the dynamic
+/// CUDA driver probe.
+namespace neuroruntime.bridge
+
+/// ABI version reported by `nr_version`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// JSON request accepted by `handle_json`.
+///
+/// `op` is one of `"matmul"`, `"matvec"`, `"dot"`, `"axpy"`, or `"scale"`.
+/// Shapes are row-major; `alpha` is used by `axpy` (`a + alpha * b`) and
+/// `scale` (`alpha * a`).
+@derive(std.Json)
+pub struct BridgeRequest {
+    pub op: str
+    pub a_shape: Vec<u64>
+    pub b_shape: Vec<u64>
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+    pub alpha: f32
+}
+
+/// JSON response returned by `handle_json`.
+@derive(std.Json)
+pub struct BridgeResponse {
+    pub ok: bool
+    pub result_shape: Vec<u64>
+    pub result: Vec<f32>
+    pub error: str
+}
+
+/// Driver-level CUDA metadata; `devices <= 0` means no usable driver/device.
+pub struct CudaInfo {
+    pub devices: i32
+    pub driver_version: i32
+    pub name: str
+}
+
+/// Direct bindings to the C shim `bridge/cuda/nr_cuda.c` (`nr_cuda_probe`).
+pub shareable extern service CudaDriver {
+    priv fn nr_cuda_probe(mut name_out: [u8], @ptr mut driver_version: [i32]) -> i32 = "nr_cuda_probe";
+}
+
+fn empty_f32() -> Vec<f32> {
+    Vec.with_capacity(0u64)
+}
+
+fn empty_u64() -> Vec<u64> {
+    Vec.with_capacity(0u64)
+}
+
+fn empty_request() -> BridgeRequest {
+    BridgeRequest { op: "", a_shape: empty_u64(), b_shape: empty_u64(), a: empty_f32(), b: empty_f32(), alpha: 0.0f32 }
+}
+
+fn err_response(msg: str) -> BridgeResponse {
+    BridgeResponse { ok: false, result_shape: empty_u64(), result: empty_f32(), error: msg.clone() }
+}
+
+fn ok_response(t: neuroruntime.tensor.Tensor) -> BridgeResponse {
+    BridgeResponse { ok: true, result_shape: t.shape.clone(), result: t.data.clone(), error: "" }
+}
+
+fn scalar_response(value: f32) -> BridgeResponse {
+    let shape: Vec<u64> = Vec.with_capacity(1u64)
+    shape.push(1u64)
+    let result: Vec<f32> = Vec.with_capacity(1u64)
+    result.push(value)
+    BridgeResponse { ok: true, result_shape: shape, result, error: "" }
+}
+
+fn compute(req: BridgeRequest) -> BridgeResponse needs { blas.Blas } fails { neuroruntime.tensor.TensorError, blas.Error } {
+    if req.op == "matmul" {
+        let a = neuroruntime.tensor.from_slice(req.a_shape, req.a)?
+        let b = neuroruntime.tensor.from_slice(req.b_shape, req.b)?
+        return ok_response(neuroruntime.tensor.matmul(a, b)?)
+    }
+    if req.op == "matvec" {
+        let a = neuroruntime.tensor.from_slice(req.a_shape, req.a)?
+        let x = neuroruntime.tensor.from_slice(req.b_shape, req.b)?
+        return ok_response(neuroruntime.tensor.matvec(a, x)?)
+    }
+    if req.op == "dot" {
+        let a = neuroruntime.tensor.from_slice(req.a_shape, req.a)?
+        let b = neuroruntime.tensor.from_slice(req.b_shape, req.b)?
+        return scalar_response(neuroruntime.tensor.dot(a, b)?)
+    }
+    if req.op == "axpy" {
+        let a = neuroruntime.tensor.from_slice(req.a_shape, req.a)?
+        let b = neuroruntime.tensor.from_slice(req.b_shape, req.b)?
+        return ok_response(neuroruntime.tensor.axpy(a, b, req.alpha)?)
+    }
+    if req.op == "scale" {
+        let a = neuroruntime.tensor.from_slice(req.a_shape, req.a)?
+        return ok_response(neuroruntime.tensor.scale(a, req.alpha))
+    }
+    err_response("unknown op")
+}
+
+/// Handles one JSON bridge request and returns a JSON `BridgeResponse`.
+/// Invalid JSON decodes to an empty request and reports `ok == false`.
+pub fn handle_json(request_text: str) -> str needs { blas.Blas } {
+    let req = std.json.decode<BridgeRequest>(request_text) ?? empty_request()
+    let resp = try {
+        compute(req)?
+    } catch {
+        neuroruntime.tensor.TensorError.EmptyShape {} => err_response("tensor: empty shape"),
+        neuroruntime.tensor.TensorError.ZeroDimension {} => err_response("tensor: zero dimension"),
+        neuroruntime.tensor.TensorError.DimensionOverflow {} => err_response("tensor: dimension overflow"),
+        neuroruntime.tensor.TensorError.ElementCount { .. } => err_response("tensor: element count mismatch"),
+        neuroruntime.tensor.TensorError.Rank { .. } => err_response("tensor: rank mismatch"),
+        neuroruntime.tensor.TensorError.ShapeMismatch { .. } => err_response("tensor: shape mismatch"),
+        neuroruntime.tensor.TensorError.InvalidEncoding {} => err_response("tensor: invalid encoding"),
+        blas.Error.InvalidStride { .. } => err_response("blas: invalid stride"),
+        blas.Error.InvalidLeadingDim { .. } => err_response("blas: invalid leading dimension"),
+        blas.Error.BufferTooSmall { .. } => err_response("blas: buffer too small"),
+        blas.Error.DimensionOverflow {} => err_response("blas: dimension overflow"),
+    }
+    std.json.encode(resp)
+}
+
+fn saxpy_status(n: u64, alpha: f32, x: [f32], mut y: [f32]) -> i32 needs { blas.Blas } {
+    try {
+        blas.Blas.saxpy(n, alpha, x, 1u64, mut y, 1u64)?
+        0i32
+    } catch {
+        blas.Error.InvalidStride { .. } => -1i32,
+        blas.Error.InvalidLeadingDim { .. } => -1i32,
+        blas.Error.BufferTooSmall { .. } => -1i32,
+        blas.Error.DimensionOverflow {} => -1i32,
+    }
+}
+
+fn sgemm_status(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut c: [f32]) -> i32 needs { blas.Blas } {
+    try {
+        blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a, k, b, n, 0.0f32, mut c, n)?
+        0i32
+    } catch {
+        blas.Error.InvalidStride { .. } => -1i32,
+        blas.Error.InvalidLeadingDim { .. } => -1i32,
+        blas.Error.BufferTooSmall { .. } => -1i32,
+        blas.Error.DimensionOverflow {} => -1i32,
+    }
+}
+
+fn sgemv_status(m: u64, n: u64, a: [f32], x: [f32], mut y: [f32]) -> i32 needs { blas.Blas } {
+    try {
+        blas.Blas.sgemv(.NoTrans, m, n, 1.0f32, a, n, x, 1u64, 0.0f32, mut y, 1u64)?
+        0i32
+    } catch {
+        blas.Error.InvalidStride { .. } => -1i32,
+        blas.Error.InvalidLeadingDim { .. } => -1i32,
+        blas.Error.BufferTooSmall { .. } => -1i32,
+        blas.Error.DimensionOverflow {} => -1i32,
+    }
+}
+
+/// C ABI: returns the bridge ABI version.
+@export("nr_version")
+pub fn nr_version() -> u32 {
+    ABI_VERSION
+}
+
+/// C ABI: `y := alpha * x + y`. Returns 0 on success, -1 on invalid input.
+@export("nr_axpy")
+pub fn nr_axpy(n: u64, alpha: f32, x: [f32], mut y: [f32]) -> i32 {
+    provide { blas.Ref } {
+        saxpy_status(n, alpha, x, mut y)
+    }
+}
+
+/// C ABI: `c := a * b` for row-major `m x k` and `k x n` matrices.
+/// Returns 0 on success, -1 on invalid input.
+@export("nr_sgemm")
+pub fn nr_sgemm(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut c: [f32]) -> i32 {
+    provide { blas.Ref } {
+        sgemm_status(m, n, k, a, b, mut c)
+    }
+}
+
+/// C ABI: `y := a * x` for row-major `m x n` matrix and length-`n` vector.
+/// Returns 0 on success, -1 on invalid input.
+@export("nr_matvec")
+pub fn nr_matvec(m: u64, n: u64, a: [f32], x: [f32], mut y: [f32]) -> i32 {
+    provide { blas.Ref } {
+        sgemv_status(m, n, a, x, mut y)
+    }
+}
+
+/// Queries the CUDA driver through the C shim without any link-time CUDA
+/// dependency. When unavailable, returns `devices == 0`, `driver_version == 0`
+/// and an empty name.
+pub fn cuda_probe() -> CudaInfo needs { CudaDriver } {
+    let buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+    let ver: Vec<i32> = std.Vec.filled(1u64, 0i32)
+    let devices = CudaDriver.nr_cuda_probe(mut buf, mut ver)
+    let driver_version = ver[0]
+    let end = 0u64
+    while end < buf.len() && buf[end] != 0u8 {
+        end += 1u64
+    }
+    let trimmed: Vec<u8> = Vec.with_capacity(end)
+    let i = 0u64
+    while i < end {
+        trimmed.push(buf[i])
+        i += 1u64
+    }
+    let name = try {
+        std.text.from_utf8(trimmed)?
+    } catch {
+        std.Malformed { .. } => "unknown",
+    }
+    CudaInfo { devices, driver_version, name }
+}
+
+

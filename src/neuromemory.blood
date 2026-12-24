@@ -344,7 +344,7 @@ pub fn MemoryStore.from_bytes(bytes: [u8]) -> MemoryStore fails { MemoryError } 
 }
 
 /// Atomically writes the store to `path`.
-pub fn MemoryStore.save(s: MemoryStore, path: str) needs { std.sys.Fs } fails { MemoryError, std.sys.IoError } {
+pub fn MemoryStore.save(s: MemoryStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = s.to_bytes()
     std.sys.Fs.write_atomic(path, bytes)?
 }

@@ -45,13 +45,13 @@ test "JSON bridge matmul and matvec" {
     provide { blas.Ref } {
         let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
         let b: Vec<f32> = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
-        let req = request("matmul", [2u64, 2u64], [2u64, 2u64], a.clone(), b.clone(), 0.0f32)
+        let req = request("matmul", [2u64, 2u64], [2u64, 2u64], a, b, 0.0f32)
         let resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(req)))
         assert resp.ok && resp.result_shape.len() == 2u64 && resp.result_shape[0] == 2u64 && resp.result_shape[1] == 2u64
         assert resp.result.len() == 4u64
         assert near(resp.result[0], 19.0f32) && near(resp.result[1], 22.0f32) && near(resp.result[2], 43.0f32) && near(resp.result[3], 50.0f32)
         let x: Vec<f32> = [5.0f32, 6.0f32]
-        let req2 = request("matvec", [2u64, 2u64], [2u64], a.clone(), x, 0.0f32)
+        let req2 = request("matvec", [2u64, 2u64], [2u64], a, x, 0.0f32)
         let resp2 = decode_response(neuroruntime.bridge.handle_json(std.json.encode(req2)))
         assert resp2.ok && resp2.result_shape.len() == 1u64 && resp2.result_shape[0] == 2u64
         assert resp2.result.len() == 2u64 && near(resp2.result[0], 17.0f32) && near(resp2.result[1], 39.0f32)
@@ -62,7 +62,7 @@ test "JSON bridge dot, axpy and scale" {
     provide { blas.Ref } {
         let u: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
         let v: Vec<f32> = [4.0f32, 5.0f32, 6.0f32]
-        let dot_req = request("dot", [3u64], [3u64], u.clone(), v.clone(), 0.0f32)
+        let dot_req = request("dot", [3u64], [3u64], u, v, 0.0f32)
         let dot_resp = decode_response(neuroruntime.bridge.handle_json(std.json.encode(dot_req)))
         assert dot_resp.ok && dot_resp.result.len() == 1u64 && near(dot_resp.result[0], 32.0f32)
         assert dot_resp.result_shape.len() == 1u64 && dot_resp.result_shape[0] == 1u64

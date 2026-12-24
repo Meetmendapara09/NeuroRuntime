@@ -1,0 +1,105 @@
+/// Production smoke checks that exercise the public module APIs.
+namespace neuroruntime.selfcheck
+
+priv fn deps(vals: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(vals.len())
+    for v in vals { out.push(v) }
+    out
+}
+
+priv fn empty_memory(dim: u64) -> neuroruntime.memory.MemoryStore {
+    neuroruntime.memory.MemoryStore { dimension: dim, records: Vec.new(), next_id: 0u64 }
+}
+
+priv fn check_tensor() -> bool needs { blas.Blas } {
+    let z = neuroruntime.tensor.zeros([2u64]) ?? neuroruntime.tensor.scalar(0.0f32)
+    let m = neuroruntime.tensor.matrix(2u64, 2u64, [1.0f32, 2.0f32, 3.0f32, 4.0f32]) ?? neuroruntime.tensor.scalar(0.0f32)
+    let other = neuroruntime.tensor.matrix(2u64, 2u64, [4.0f32, 3.0f32, 2.0f32, 1.0f32]) ?? neuroruntime.tensor.scalar(0.0f32)
+    let added = neuroruntime.tensor.add(m, other) ?? neuroruntime.tensor.scalar(0.0f32)
+    let subbed = neuroruntime.tensor.sub(m, other) ?? neuroruntime.tensor.scalar(0.0f32)
+    let multiplied = neuroruntime.tensor.mul(m, other) ?? neuroruntime.tensor.scalar(0.0f32)
+    let transposed = neuroruntime.tensor.transpose(m) ?? neuroruntime.tensor.scalar(0.0f32)
+    let relu = neuroruntime.tensor.relu(neuroruntime.tensor.vector([-2.0f32, 3.0f32]))
+    let sig = neuroruntime.tensor.sigmoid(neuroruntime.tensor.vector([0.0f32]))
+    let sm = neuroruntime.tensor.softmax(neuroruntime.tensor.vector([0.0f32, 0.0f32])) ?? neuroruntime.tensor.scalar(0.0f32)
+    let y: Vec<f32> = [3.0f32, 4.0f32]
+    neuroruntime.tensor.axpy_into(2.0f32, neuroruntime.tensor.vector([1.0f32, 2.0f32]), mut y) ?? ()
+    let bytes = neuroruntime.tensor.to_bytes(m)
+    let back = neuroruntime.tensor.from_bytes(bytes) ?? neuroruntime.tensor.scalar(0.0f32)
+    let nrm = neuroruntime.tensor.norm(neuroruntime.tensor.vector([3.0f32, 4.0f32])) ?? -1.0f32
+    let cos = neuroruntime.tensor.cosine_similarity(neuroruntime.tensor.vector([1.0f32, 2.0f32]), neuroruntime.tensor.vector([1.0f32, 2.0f32])) ?? -1.0f32
+    let shape_ok = z.numel() == 2u64 && neuroruntime.tensor.shape_text(z).len() > 0u64 && m.numel() == 4u64
+    let get_ok = if m.get(0u64) is .Some(v) { v == 1.0f32 } else { false }
+    let arg_ok = if neuroruntime.tensor.argmax(m) is .Some(idx) { idx == 3u64 } else { false }
+    let arith_ok = added.data[0] == 5.0f32 && added.data[3] == 5.0f32 && subbed.data[0] == -3.0f32 && subbed.data[3] == 3.0f32 && multiplied.data[0] == 4.0f32 && multiplied.data[3] == 4.0f32 && m.get2(1u64, 1u64) == 4.0f32
+    let activations_ok = relu.data[0] == 0.0f32 && relu.data[1] == 3.0f32 && (sig.data[0] - 0.5f32).abs() < 0.001f32 && (sm.data[0] + sm.data[1] - 1.0f32).abs() < 0.001f32
+    let buffer_ok = y[0] == 5.0f32 && y[1] == 8.0f32 && transposed.data[1] == 3.0f32 && transposed.data[2] == 2.0f32
+    let numeric_ok = (nrm - 5.0f32).abs() < 0.001f32 && (cos - 1.0f32).abs() < 0.001f32
+    let bytes_ok = bytes.len() > 0u64 && back.numel() == 4u64 && back.data[3] == 4.0f32
+    shape_ok && get_ok && arg_ok && arith_ok && activations_ok && buffer_ok && numeric_ok && bytes_ok
+}
+
+priv fn check_graph() -> bool {
+    let specs = [
+        neuroruntime.graph.EdgeSpec { from: 0u64, to: 1u64, weight: 2.0f32 },
+        neuroruntime.graph.EdgeSpec { from: 1u64, to: 2u64, weight: 3.0f32 },
+    ]
+    let g = neuroruntime.graph.Graph.from_edges(3u64, specs) ?? neuroruntime.graph.Graph { nodes: 3u64, adjacency: std.Vec.filled(3u64, Vec.new()) }
+    let out0 = neuroruntime.graph.out_degree(g, 0u64) ?? 0u64
+    let edges = neuroruntime.graph.neighbors(g, 0u64) ?? g.adjacency[0]
+    let topo = neuroruntime.graph.topological_sort(g) ?? Vec.with_capacity(0u64)
+    let dist = neuroruntime.graph.dijkstra(g, 0u64) ?? std.Vec.filled(3u64, std.f32.INFINITY)
+    let y = neuroruntime.graph.spmv(g, neuroruntime.tensor.vector([1.0f32, 1.0f32, 1.0f32])) ?? neuroruntime.tensor.scalar(0.0f32)
+    out0 == 1u64 && edges.len() == 1u64 && edges[0].to == 1u32 && topo.len() == 3u64 && dist[2] == 5.0f32 && y.numel() == 3u64 && y.data[0] == 2.0f32 && y.data[1] == 3.0f32 && y.data[2] == 0.0f32
+}
+
+priv fn check_memory() -> bool needs { std.sys.Fs } {
+    let store = neuroruntime.memory.MemoryStore.new(2u64) ?? empty_memory(2u64)
+    let id = store.insert("a", "t", neuroruntime.tensor.vector([1.0f32, 0.0f32]), 0.5f32) ?? 99u64
+    let boosted = store.reinforce(id, 0.25f32) ?? 0.0f32
+    let has_before = store.has(id)
+    let stats = store.stats()
+    let bytes = store.to_bytes()
+    let restored = neuroruntime.memory.MemoryStore.from_bytes(bytes) ?? empty_memory(2u64)
+    store.save("/selfcheck.bin") ?? ()
+    let loaded = neuroruntime.memory.MemoryStore.load_from("/selfcheck.bin") ?? empty_memory(2u64)
+    let forgotten = store.forget(id) ?? false
+    let has_after = store.has(id)
+    let pruned = store.prune(0.0f32) ?? 99u64
+    has_before && has_after == false && forgotten && pruned == 0u64 && stats.records == 1u64 && stats.dimension == 2u64 && (boosted - 0.75f32).abs() < 0.001f32 && restored.record_count() == 1u64 && loaded.record_count() == 1u64
+}
+
+priv fn check_scheduler() -> bool {
+    let specs = [
+        neuroruntime.scheduler.TaskSpec { name: "a", priority: 1i32, cost: 2u64, deps: deps([]) },
+        neuroruntime.scheduler.TaskSpec { name: "b", priority: 2i32, cost: 3u64, deps: deps([0u32]) },
+    ]
+    let sch = neuroruntime.scheduler.Scheduler.from_specs(specs) ?? neuroruntime.scheduler.Scheduler.new()
+    let empty_waves: Vec<Vec<u32>> = Vec.with_capacity(0u64)
+    let empty_order: Vec<u32> = Vec.with_capacity(0u64)
+    let plan = sch.plan() ?? neuroruntime.scheduler.Plan { waves: empty_waves, order: empty_order }
+    let results = sch.execute_sequential(plan)
+    let st = sch.stats() ?? neuroruntime.scheduler.PlanStats { tasks: 0u64, waves: 0u64, max_width: 0u64, total_cost: 0u64 }
+    sch.task_count() == 2u64 && results.len() == 2u64 && st.tasks == 2u64 && st.waves == 2u64 && st.max_width == 1u64 && st.total_cost == 5u64
+}
+
+priv fn check_trace() -> bool {
+    let t = neuroruntime.trace.Trace.new(3u64, 4u64)
+    let root = t.record_span(neuroruntime.trace.NO_PARENT, "root", 0u64, 100u64, true) ?? 99u64
+    let _ = t.record_span(root, "child", 10u64, 25u64, true) ?? 99u64
+    let children = t.children(neuroruntime.trace.NO_PARENT) ?? Vec.with_capacity(0u64)
+    let sp = t.span(root) ?? neuroruntime.trace.Span { trace_id: 0u64, id: 0u64, parent_id: neuroruntime.trace.NO_PARENT, name: "", start_ns: 0u64, duration_ns: 0u64, ok: false }
+    let json = t.to_json()
+    let parsed = neuroruntime.trace.Trace.from_json(json) ?? neuroruntime.trace.Trace.new(0u64, 0u64)
+    children.len() == 1u64 && children[0] == root && sp.name == "root" && sp.duration_ns == 100u64 && json.len() > 0u64 && parsed.span_count() == 2u64 && t.total_duration() == 100u64
+}
+
+pub fn run() -> str needs { blas.Blas, std.sys.Fs } {
+    let out = "NeuroRuntime selftest\n"
+    if check_tensor() { out.push("tensor: ok\n") } else { out.push("tensor: FAILED\n") }
+    if check_graph() { out.push("graph: ok\n") } else { out.push("graph: FAILED\n") }
+    if check_memory() { out.push("memory: ok\n") } else { out.push("memory: FAILED\n") }
+    if check_scheduler() { out.push("scheduler: ok\n") } else { out.push("scheduler: FAILED\n") }
+    if check_trace() { out.push("trace: ok\n") } else { out.push("trace: FAILED\n") }
+    out
+}

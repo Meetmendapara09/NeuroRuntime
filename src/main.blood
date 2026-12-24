@@ -2,7 +2,7 @@
 namespace neuroruntime
 
 fn usage() -> str {
-    "NeuroRuntime 0.1.0 (ABI 1)\n\n  neuroruntime [command] [args]\n\nCommands:\n  demo             run a compact end-to-end demo (default)\n  bench [name]     run built-in benchmark workloads (gemm, axpy, bfs, spmv, pagerank, memory, scheduler, trace)\n  bridge <json>    run one NeuroBridge JSON request and print the response\n  info             show version, module list and CUDA driver probe\n  cuda             probe CUDA driver availability\n  version          print version\n  help             show this text\n"
+    "NeuroRuntime 0.1.0 (ABI 1)\n\n  neuroruntime [command] [args]\n\nCommands:\n  demo             run a compact end-to-end demo (default)\n  bench [name]     run built-in benchmark workloads (gemm, axpy, bfs, spmv, pagerank, memory, scheduler, trace)\n  bridge <json>    run one NeuroBridge JSON request and print the response\n  selftest         smoke-check all public module APIs\n  info             show version, module list and CUDA driver probe\n  cuda             probe CUDA driver availability\n  version          print version\n  help             show this text\n"
 }
 
 fn demo() -> str needs { blas.Blas, std.tasks.Tasks } {
@@ -114,6 +114,12 @@ fn cli(args: [str]) -> u8 needs { std.sys.Host, neuroruntime.bridge.CudaDriver, 
         let response = neuroruntime.bridge.handle_json(args[1u64])
         std.sys.Stdio.write_out(response)?
         std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "selftest" {
+        provide { std.sys.MemFs } {
+            std.sys.Stdio.write_out(neuroruntime.selfcheck.run())?
+        }
         return 0u8
     }
     if cmd == "info" {

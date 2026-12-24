@@ -1,0 +1,234 @@
+/// Deterministic dependency-aware task scheduler: priority waves, stats and
+/// parallel execution on the Blood worker pool (`std.tasks.PoolTasks`).
+///
+/// Tasks are appended with `add_task` (dependencies may point at any existing
+/// task) or loaded with `from_specs` (arbitrary dependency graphs). `plan`
+/// builds Kahn-style waves; within each wave, ready tasks run in descending
+/// priority and ascending id order. Cycles are reported as `SchedulerError.Cycle`.
+namespace neuroruntime.scheduler
+
+/// A task specification: name, priority (higher runs first), simulated cost
+/// (work units) and the ids of tasks that must complete before it.
+pub struct TaskSpec {
+    pub name: str
+    pub priority: i32
+    pub cost: u64
+    pub deps: Vec<u32>
+}
+
+/// A deterministic plan: dependency waves and the flattened execution order.
+pub struct Plan {
+    pub waves: Vec<Vec<u32>>
+    pub order: Vec<u32>
+}
+
+/// Aggregate metrics for a plan.
+@derive(Copy)
+pub struct PlanStats {
+    pub tasks: u64
+    pub waves: u64
+    pub max_width: u64
+    pub total_cost: u64
+}
+
+/// Errors raised by scheduler construction and planning.
+@derive(std.Eq, std.Show, Copy)
+pub enum SchedulerError {
+    /// A dependency referenced a task id outside `0..tasks`.
+    TaskIndexOutOfRange { task: u64, tasks: u64 },
+    /// Task ids are `u32`; the scheduler cannot grow past `u32.MAX`.
+    TooManyTasks,
+    /// The dependency graph contains a directed cycle.
+    Cycle,
+}
+
+/// Task ids are bounded by `u32`.
+pub const MAX_TASKS: u64 = 4_294_967_295u64
+
+/// A growable scheduler.
+pub struct Scheduler {
+    pub specs: Vec<TaskSpec>
+}
+
+/// Creates an empty scheduler.
+pub fn Scheduler.new() -> Scheduler {
+    let specs: Vec<TaskSpec> = Vec.new()
+    Scheduler { specs }
+}
+
+/// Builds a scheduler from complete task specifications.
+///
+/// Dependencies may reference any task in the list (including later ids or
+/// self, which `plan` reports as `Cycle`); out-of-range deps fail immediately.
+pub fn Scheduler.from_specs(specs: [TaskSpec]) -> Scheduler fails { SchedulerError } {
+    if specs.len() > MAX_TASKS {
+        fail SchedulerError.TooManyTasks
+    }
+    let out: Vec<TaskSpec> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        for d in spec.deps {
+            if d.to_u64() >= specs.len() {
+                fail SchedulerError.TaskIndexOutOfRange { task: d.to_u64(), tasks: specs.len() }
+            }
+        }
+        out.push(TaskSpec {
+            name: spec.name.clone(),
+            priority: spec.priority,
+            cost: spec.cost,
+            deps: spec.deps.clone(),
+        })
+    }
+    Scheduler { specs: out }
+}
+
+/// Number of tasks in the scheduler.
+pub fn Scheduler.task_count(s: Scheduler) -> u64 {
+    s.specs.len()
+}
+
+/// Appends a task whose dependencies refer to existing tasks; returns its id.
+pub fn Scheduler.add_task(mut s: Scheduler, name: str, priority: i32, cost: u64, deps: [u32]) -> u32 fails { SchedulerError } {
+    if s.specs.len() >= MAX_TASKS {
+        fail SchedulerError.TooManyTasks
+    }
+    let tasks = s.specs.len()
+    for d in deps {
+        if d.to_u64() >= tasks {
+            fail SchedulerError.TaskIndexOutOfRange { task: d.to_u64(), tasks }
+        }
+    }
+    let id = s.specs.len().to_u32()
+    s.specs.push(TaskSpec { name: name.clone(), priority, cost, deps: std.slice.to_vec(deps) })
+    id
+}
+
+/// Builds dependency waves with Kahn's algorithm, ordering each wave by
+/// descending priority and then ascending task id.
+pub fn Scheduler.plan(s: Scheduler) -> Plan fails { SchedulerError } {
+    let n = s.specs.len()
+    let indegree: Vec<u64> = std.Vec.filled(n, 0u64)
+    let dependents: Vec<Vec<u32>> = std.Vec.filled(n, Vec.new())
+    let i = 0u64
+    while i < n {
+        for d in s.specs[i].deps {
+            let du = d.to_u64()
+            if du >= n {
+                fail SchedulerError.TaskIndexOutOfRange { task: du, tasks: n }
+            }
+            indegree[i] += 1u64
+            dependents[du].push(i.to_u32())
+        }
+        i += 1u64
+    }
+    let waves: Vec<Vec<u32>> = Vec.new()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let ready: Vec<u32> = Vec.new()
+    for k in 0u64..n {
+        if indegree[k] == 0u64 {
+            ready.push(k.to_u32())
+        }
+    }
+    while ready.len() > 0u64 {
+        ready.sort_by { a, b =>
+            let ia = a.to_u64()
+            let ib = b.to_u64()
+            let pa = s.specs[ia].priority
+            let pb = s.specs[ib].priority
+            if pa > pb {
+                .Less
+            } else if pa < pb {
+                .Greater
+            } else if ia < ib {
+                .Less
+            } else if ia > ib {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let wave: Vec<u32> = Vec.with_capacity(ready.len())
+        for id in ready {
+            wave.push(id)
+            order.push(id)
+        }
+        waves.push(wave.clone())
+        let next: Vec<u32> = Vec.new()
+        for id in wave {
+            for dependent in dependents[id.to_u64()] {
+                let t = dependent.to_u64()
+                indegree[t] -= 1u64
+                if indegree[t] == 0u64 {
+                    next.push(dependent)
+                }
+            }
+        }
+        ready = next
+    }
+    if order.len() != n {
+        fail SchedulerError.Cycle
+    }
+    Plan { waves, order }
+}
+
+/// Computes aggregate statistics for the scheduler's dependency plan.
+pub fn Scheduler.stats(s: Scheduler) -> PlanStats fails { SchedulerError } {
+    let plan = s.plan()?
+    let max_width = 0u64
+    for wave in plan.waves {
+        if wave.len() > max_width {
+            max_width = wave.len()
+        }
+    }
+    let total_cost = 0u64
+    for spec in s.specs {
+        total_cost += spec.cost
+    }
+    PlanStats { tasks: s.specs.len(), waves: plan.waves.len(), max_width, total_cost }
+}
+
+/// Deterministic integer-mixing work unit used by `execute` to model task cost.
+/// The result depends only on `id` and `iterations`.
+pub fn mix_work(id: u32, iterations: u64) -> u64 {
+    let x = id.to_u64().wrapping_add(0x9E3779B97F4A7C15u64)
+    let i = 0u64
+    while i < iterations {
+        x = x.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+        i += 1u64
+    }
+    x
+}
+
+/// Executes a plan on the worker pool, wave by wave, running each task's
+/// `cost` rounds of `mix_work`. Returns one checksum per task id.
+pub fn Scheduler.execute(s: Scheduler, plan: Plan) -> Vec<u64> needs { std.tasks.Tasks } {
+    let results: Vec<u64> = std.Vec.filled(s.specs.len(), 0u64)
+    for wave in plan.waves {
+        let work: Vec<(u32, u64)> = Vec.with_capacity(wave.len())
+        for id in wave {
+            work.push((id, s.specs[id.to_u64()].cost))
+        }
+        let done = std.tasks.par_map(work, |item: (u32, u64)| -> u64 {
+            let (id, iterations) = item
+            mix_work(id, iterations)
+        })
+        let j = 0u64
+        while j < done.len() {
+            let (id, _) = work[j]
+            results[id.to_u64()] = done[j]
+            j += 1u64
+        }
+    }
+    results
+}
+
+/// Sequential reference for `execute` with identical results per task id.
+pub fn Scheduler.execute_sequential(s: Scheduler, plan: Plan) -> Vec<u64> {
+    let results: Vec<u64> = std.Vec.filled(s.specs.len(), 0u64)
+    for wave in plan.waves {
+        for id in wave {
+            results[id.to_u64()] = mix_work(id, s.specs[id.to_u64()].cost)
+        }
+    }
+    results
+}
+
